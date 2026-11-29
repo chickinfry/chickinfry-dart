@@ -235,6 +235,8 @@ abstract class DeviceStore implements SessionStore {
   String get origin => scope.origin;
   Future<DeviceState> load();
   Future<bool> commit(DeviceState expected, DeviceState next);
+  Future<bool> commitClear(DeviceState expected, DeviceState next) =>
+      commit(expected, next);
 
   Future<bool> commitAfterSuccess(
     DeviceState expected,
@@ -657,7 +659,7 @@ abstract class DeviceStore implements SessionStore {
   Future<void> clear(DeviceState expected) async {
     final bool saved;
     try {
-      saved = await commit(
+      saved = await commitClear(
         expected,
         DeviceState(
           generation: expected.generation + 1,

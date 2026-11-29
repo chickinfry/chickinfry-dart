@@ -11,6 +11,33 @@ import 'testing/conformance.dart';
 
 const isNative = true;
 const isSupported = true;
+bool knownOffline() => false;
+
+bool isConnectionLoss(Object error) {
+  if (error is! SocketException) return false;
+  final code = error.osError?.errorCode;
+  // DNS lookup errors and network down, unreachable, reset, timeout or refusal.
+  if (Platform.isMacOS || Platform.isIOS) {
+    return const {2, 8, 50, 51, 54, 60, 61, 65}.contains(code);
+  }
+  if (Platform.isLinux || Platform.isAndroid) {
+    return const {-3, -2, 100, 101, 104, 110, 111, 113}.contains(code);
+  }
+  if (Platform.isWindows) {
+    return const {
+      10050,
+      10051,
+      10054,
+      10060,
+      10061,
+      10065,
+      11001,
+      11002,
+    }.contains(code);
+  }
+  return false;
+}
+
 final _abortKey = Object();
 
 const _readCap = 8192;

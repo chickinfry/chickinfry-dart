@@ -8,6 +8,8 @@ import 'errors.dart';
 
 const isNative = false;
 const isSupported = true;
+bool knownOffline() => !web.window.navigator.onLine;
+bool isConnectionLoss(Object error) => knownOffline();
 
 http.Client createClient(Duration timeout) => _CookieClient();
 

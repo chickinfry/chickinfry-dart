@@ -15,7 +15,7 @@ String posixStatSymbol(Abi abi) => switch (abi) {
 };
 
 Never _rejectStorage(String check) => Error.throwWithStackTrace(
-  const ClientError('failed_precondition'),
+  const ClientError('failed_precondition', reason: 'permission'),
   StackTrace.fromString('device storage check=$check\n${StackTrace.current}'),
 );
 
@@ -157,11 +157,14 @@ class PosixFiles {
   static final _nonblock = _linux ? 0x800 : 4;
   static const _readwrite = 2;
 
-  Never _failure() => throw ClientError(
-    _errno().value == 28 || _errno().value == (_linux ? 122 : 69)
+  ClientError _ioFailure(int? code) => ClientError(
+    code == 28 || code == (_linux ? 122 : 69)
         ? 'resource_exhausted'
         : 'failed_precondition',
+    reason: {1, 13, 30, _linux ? 40 : 62}.contains(code) ? 'permission' : null,
   );
+
+  Never _failure() => throw _ioFailure(_errno().value);
 
   int _open(int parent, String name, int flags, [int mode = 0]) {
     final path = name.toNativeUtf8();
@@ -371,11 +374,7 @@ class PosixFiles {
       acquired = true;
       return await body(dir);
     } on FileSystemException catch (error) {
-      throw ClientError(
-        error.osError?.errorCode == 28
-            ? 'resource_exhausted'
-            : 'failed_precondition',
-      );
+      throw _ioFailure(error.osError?.errorCode);
     } finally {
       try {
         if (lock != null) {
@@ -402,7 +401,10 @@ class PosixFiles {
   int readChunk(int fd, Pointer<Uint8> buffer, int length) =>
       _read(fd, buffer, length);
 
-  Uint8List? read(int directoryFd, String name) {
+  Uint8List? read(int directoryFd, String name) =>
+      readBounded(directoryFd, name, devicePayloadLimit);
+
+  Uint8List? readBounded(int directoryFd, String name, int limit) {
     final path = name.toNativeUtf8();
     final int fd;
     try {
@@ -423,7 +425,7 @@ class PosixFiles {
           final count = readChunk(fd, memory, 4096);
           if (count < 0) _failure();
           if (count == 0) break;
-          if (result.length + count > devicePayloadLimit) {
+          if (result.length + count > limit) {
             throw const ClientError('data_loss');
           }
           result.add(Uint8List.fromList(memory.asTypedList(count)));
@@ -443,6 +445,19 @@ class PosixFiles {
 
   void syncDirectory(int fd) {
     if (_fsync(fd) != 0) _failure();
+  }
+
+  void remove(int dir, String name) {
+    final path = name.toNativeUtf8();
+    try {
+      if (_unlinkat(dir, path, 0) == 0) {
+        syncDirectory(dir);
+      } else if (_errno().value != 2) {
+        _failure();
+      }
+    } finally {
+      calloc.free(path);
+    }
   }
 
   void rename(int dir, String from, String to) {

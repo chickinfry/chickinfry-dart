@@ -38,6 +38,10 @@ final _operationPattern = RegExp(r'^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$');
 final _errorPattern = RegExp(r'^[a-z_]+$');
 final _refreshes = <(String, String), _RefreshFlight>{};
 final _uncertain = <(String, String), Set<SessionCredentials>>{};
+final _connectionLosses = Expando<bool>();
+
+bool httpConnectionLost(ClientError error) => _connectionLosses[error] == true;
+bool httpKnownOffline() => platform.knownOffline();
 
 class _RefreshFlight {
   _RefreshFlight(this.expected);
@@ -504,11 +508,18 @@ final class HttpTransport implements PublicTransport {
       rethrow;
     } on FormatException {
       throw ClientError('internal', status: status);
-    } catch (_) {
-      throw ClientError(
+    } catch (error) {
+      final failure = ClientError(
         timedOut ? 'deadline_exceeded' : 'unavailable',
         status: status,
       );
+      if (!timedOut &&
+          status == null &&
+          operation != 'auth.refresh' &&
+          platform.isConnectionLoss(error)) {
+        _connectionLosses[failure] = true;
+      }
+      throw failure;
     } finally {
       timer.cancel();
       if (conformanceEnabled) {

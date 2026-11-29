@@ -1,12 +1,16 @@
+import 'dart:math';
+
 import '../browser_session.dart';
 import '../errors.dart';
 import '../http.dart';
+import '../offline_read.dart';
 import '../session.dart';
 import 'open_stub.dart'
     if (dart.library.io) 'native.dart'
     if (dart.library.js_interop) 'web.dart'
     as platform;
 import 'persist.dart';
+import 'read_cache.dart';
 import 'store.dart';
 
 const _browser = bool.fromEnvironment('dart.library.js_interop');
@@ -27,7 +31,11 @@ final class _AuthTransitions {
   }
 }
 
-// Generated clients supply identities; the runtime never infers them from URLs.
+/// Creates a transport for one app, project, environment, and user at a time.
+///
+/// Give the transport to the generated `createClient` function. Omit [persist]
+/// to use the platform's device storage or supply [Persist.disabled] to keep
+/// authentication only in this transport. Close the transport when finished.
 DeviceTransport createDeviceTransport({
   required String app,
   required String origin,
@@ -53,12 +61,13 @@ DeviceTransport createDeviceTransport({
 HttpTransport deviceRealtimeTransport(DeviceTransport transport) =>
     transport._transport;
 
-final class DeviceTransport implements PublicTransport {
-  DeviceTransport(this.store, {Duration timeout = const Duration(seconds: 30)})
-    : _connection = HttpTransport(store.origin, timeout: timeout) {
-    _transport = _browser ? _connection : _connection.withSession(store);
+/// An operation transport with a scoped device session.
+final class DeviceTransport implements PublicTransport, OfflineReadTransport {
+  DeviceTransport(this._store, {Duration timeout = const Duration(seconds: 30)})
+    : _connection = HttpTransport(_store.origin, timeout: timeout) {
+    _transport = _browser ? _connection : _connection.withSession(_store);
   }
-  final DeviceStore store;
+  final DeviceStore _store;
   final HttpTransport _connection;
   late final HttpTransport _transport;
   void close() => _connection.close();
@@ -72,11 +81,112 @@ final class DeviceTransport implements PublicTransport {
   Future<Object?> invokePublic(String operation, Map<String, Object?> input) =>
       _invoke(operation, input, publicOperation: true);
 
+  @override
+  Future<T> readOffline<T>(
+    String operation,
+    Map<String, Object?> input,
+    OfflineReadDefinition definition,
+    T Function(Object?, ReadMetadata) decode,
+  ) async {
+    if (definition.disabled) {
+      return invokeWithoutCache(this, operation, input, definition, decode);
+    }
+    Future<Object?> send() =>
+        _invoke(operation, input, publicOperation: definition.publicOperation);
+    Future<T> online() async => decode(await send(), const ReadMetadata());
+
+    final target = _store;
+    if (target is! ReadCacheStore) return online();
+    final DeviceState before;
+    try {
+      before = await target.load();
+    } on ClientError catch (error) {
+      if (target.blocked) rethrow;
+      throw offlineStorageFailure(error);
+    }
+    final session = before.session;
+    if (session == null ||
+        target.transientState != null ||
+        before.authTransitionUnknown ||
+        before.refreshSent) {
+      return online();
+    }
+
+    var fromCache = false;
+    Object? wire;
+    try {
+      wire = await send();
+    } on ClientError catch (error) {
+      if (!httpConnectionLost(error)) rethrow;
+      fromCache = true;
+    }
+
+    final key = readCacheKey(
+      session.userId,
+      operation,
+      definition.revision,
+      input,
+    );
+    return (target as ReadCacheStore).updateReadCache(
+      before,
+      (current, read, write) {
+        ReadCache cache;
+        ClientError? corruption;
+        try {
+          cache = ReadCache.load(read(), current);
+        } on ClientError catch (error) {
+          final failure = error.code == 'data_loss'
+              ? offlineStorageFailure(error)
+              : error;
+          if (fromCache ||
+              failure.code != 'offline_storage_error' ||
+              failure.reason != 'corrupt') {
+            rethrow;
+          }
+          corruption = failure;
+          cache = ReadCache.load(null, current);
+        }
+        final now = DateTime.now().toUtc();
+        final previous = cache.observedAt;
+        cache.observedAt = max(previous, now.millisecondsSinceEpoch);
+        final session = current.session!;
+        final expiresAt = min(
+          DateTime.parse(session.expiresAt).millisecondsSinceEpoch,
+          DateTime.parse(session.refreshExpiresAt).millisecondsSinceEpoch,
+        );
+        final usable =
+            now.millisecondsSinceEpoch >= previous &&
+            expiresAt > cache.observedAt;
+        if (fromCache) {
+          if (cache.observedAt != previous) write(cache.encode());
+          if (!usable) throw const ClientError('unauthenticated');
+          return cache.read(key, decode);
+        }
+        final storedAt = usable ? now.toIso8601String() : null;
+        final output = decode(wire, ReadMetadata(storedAt: storedAt));
+        if (storedAt == null) {
+          if (corruption != null) throw corruption;
+          if (cache.observedAt != previous) write(cache.encode());
+          return output;
+        }
+        cache.put(key, storedAt, wire, definition.fields);
+        write(cache.encode(newest: key));
+        if (corruption != null) throw corruption;
+        return output;
+      },
+      withoutCache: () {
+        if (fromCache) throw const ClientError('unauthenticated');
+        return decode(wire, const ReadMetadata());
+      },
+    );
+  }
+
   Future<Object?> _invoke(
     String operation,
     Map<String, Object?> input, {
     required bool publicOperation,
   }) async {
+    final store = _store;
     store.requireAvailable();
     final auth = const {
       'auth.signup',
@@ -139,6 +249,16 @@ final class DeviceTransport implements PublicTransport {
       }
     }
     if (operation == 'auth.logout') {
+      final clearsCache = store is ReadCacheStore;
+      ClientError? localFailure;
+      if (clearsCache) {
+        // Invalidate pending reads before waiting for the remote logout.
+        try {
+          await store.clear(before);
+        } on ClientError catch (error) {
+          localFailure = error;
+        }
+      }
       Object? result;
       try {
         if (_browser) {
@@ -149,7 +269,8 @@ final class DeviceTransport implements PublicTransport {
               .invoke(operation, input);
         }
       } finally {
-        await store.clear(before);
+        if (!clearsCache) await store.clear(before);
+        if (localFailure != null) throw localFailure;
       }
       if (!_browser && before.session == null) {
         throw const ClientError('unauthenticated');
@@ -430,4 +551,8 @@ final class DeviceTransport implements PublicTransport {
       }
     }
   }
+}
+
+extension DeviceTransportTesting on DeviceTransport {
+  DeviceStore get store => _store;
 }

@@ -45,12 +45,19 @@ final class OperationError implements Exception {
 
 /// ClientError reports a local failure without exposing response details.
 final class ClientError implements Exception {
-  const ClientError(this.code, {this.status, this.operationError, this.cause});
+  const ClientError(
+    this.code, {
+    this.status,
+    this.operationError,
+    this.cause,
+    this.reason,
+  });
 
   final String code;
   final int? status;
   final OperationError? operationError;
   final Object? cause;
+  final String? reason;
 
   @override
   String toString() {
@@ -70,6 +77,9 @@ final class ClientError implements Exception {
       'unimplemented' => 'Use a supported platform, authentication transport, and storage version.',
       'internal' => 'The response or client state was invalid; check the server origin and update the SDK.',
       'unauthenticated' => 'A valid session is required.',
+      'offline_cache_miss' => 'No cached result for this operation and input.',
+      'offline_unavailable' => 'This operation is unavailable offline.',
+      'offline_storage_error' => 'The offline device storage operation failed.',
       _ => null,
     };
     final suffix = status == null ? '' : ', HTTP $status';

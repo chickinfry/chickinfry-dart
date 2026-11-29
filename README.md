@@ -98,6 +98,36 @@ Local failures use `ClientError`.
 
 Proxy connections preserve SDK routing and caller deadlines; connection/TLS socket cancellation remains SDK-managed.
 
+## Offline reads
+
+On macOS and Linux, pass a device transport to the generated client:
+
+```dart
+final transport = createDeviceTransport(
+  app: 'inventory-desktop',
+  origin: 'https://api.example.com',
+  project: 'inventory',
+  environment: 'production',
+  screen: 'signin',
+);
+final client = createClient(transport);
+```
+
+After you sign in through that client, operations declared with `method: GET`
+save validated results on the device. They return the same output fields with
+`metadata.fromCache`, `metadata.pending`, and `metadata.storedAt`. The storage
+time is a UTC string. Access to a cached result ends when the last verified
+access credential expires. Logout removes the local cache even if remote
+logout fails. Close the transport when the app finishes.
+
+`offline: false` keeps the operation's online output shape and returns
+`offline_unavailable` on a recognized disconnect. A missing result returns
+`offline_cache_miss`. Device failures use `offline_storage_error` and report
+details in `ClientError.reason`. Browser reads, custom transports,
+and clients without a durable device session use the regular online call.
+A validated online response can rebuild a corrupt cache. The call that detects
+the corruption still reports the storage error.
+
 ## Browser transport preview
 
 `HttpTransport` selects cookie-only Fetch in browsers. Pass an explicit server

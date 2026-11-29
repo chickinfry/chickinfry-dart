@@ -3,9 +3,11 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import '../errors.dart';
+import '../offline_read.dart';
 import '../session.dart';
 import 'files.dart';
 import 'persist.dart';
+import 'read_cache.dart';
 import 'store.dart';
 
 String resolveDirectory(String directory) {
@@ -26,7 +28,7 @@ DeviceStore openDevice(DeviceScope scope, Persist? persist) {
   return NativeDeviceStore(scope, directory: persist?.directory);
 }
 
-final class NativeDeviceStore extends DeviceStore {
+final class NativeDeviceStore extends DeviceStore implements ReadCacheStore {
   NativeDeviceStore(super.scope, {String? directory, PosixFiles? files})
     : _base = directory,
       _files = files ?? PosixFiles();
@@ -159,10 +161,23 @@ final class NativeDeviceStore extends DeviceStore {
   }
 
   @override
-  Future<bool> commit(DeviceState expected, DeviceState next) {
+  Future<bool> commit(DeviceState expected, DeviceState next) =>
+      _commit(expected, next, clearCache: false);
+
+  @override
+  Future<bool> commitClear(DeviceState expected, DeviceState next) =>
+      _commit(expected, next, clearCache: true);
+
+  Future<bool> _commit(
+    DeviceState expected,
+    DeviceState next, {
+    required bool clearCache,
+  }) {
     requireAvailable();
     final memory = transientState;
-    if (memory == null) return _commitPersistent(expected, next);
+    if (memory == null) {
+      return _commitPersistent(expected, next, clearCache: clearCache);
+    }
     if (memory.generation != expected.generation ||
         memory.authGeneration != expected.authGeneration ||
         jsonEncode(memory.toJson()) != jsonEncode(expected.toJson())) {
@@ -179,12 +194,14 @@ final class NativeDeviceStore extends DeviceStore {
       if (transientState == null) {
         return false;
       }
+      if (clearCache && recovered.session != null) return false;
       if (next.authTransitionUnknown &&
           next.authTransitionId != memory.authTransitionId &&
           recovered.authTransitionId != next.authTransitionId) {
         return false;
       }
       _write(dir, current, prepareWrite(recovered));
+      if (clearCache) _removeReadCache(dir);
       return true;
     }, root: _root);
   }
@@ -198,14 +215,27 @@ final class NativeDeviceStore extends DeviceStore {
     return super.claimRefresh(expected);
   }
 
-  Future<bool> _commitPersistent(DeviceState expected, DeviceState next) {
+  Future<bool> _commitPersistent(
+    DeviceState expected,
+    DeviceState next, {
+    required bool clearCache,
+  }) {
     requireAvailable();
     if (!Platform.isMacOS && !Platform.isLinux) {
       throw const ClientError('failed_precondition');
     }
     return _files.locked(directory, (dir) async {
       final current = _load(dir);
-      if (current.generation != expected.generation ||
+      if (clearCache &&
+          current.authGeneration == expected.authGeneration &&
+          current.session?.userId == expected.session?.userId &&
+          current.session?.sessionId == expected.session?.sessionId) {
+        // A refresh or signup update cannot keep the session being cleared alive.
+        next = DeviceState(
+          generation: current.generation + 1,
+          authGeneration: next.authGeneration,
+        );
+      } else if (current.generation != expected.generation ||
           current.authGeneration != expected.authGeneration ||
           jsonEncode(current.toJson()) != jsonEncode(expected.toJson())) {
         return false;
@@ -216,11 +246,68 @@ final class NativeDeviceStore extends DeviceStore {
       }
       next = prepareWrite(next);
       _write(dir, current, next);
+      if (clearCache) _removeReadCache(dir);
       return true;
     }, root: _root);
   }
 
+  void _removeReadCache(int dir) {
+    try {
+      _files.remove(dir, readCacheFile);
+    } on ClientError catch (error) {
+      throw offlineStorageFailure(error);
+    }
+  }
+
+  @override
+  Future<T> updateReadCache<T>(
+    DeviceState expected,
+    T Function(DeviceState, Uint8List? Function(), void Function(Uint8List))
+    update, {
+    required T Function() withoutCache,
+  }) async {
+    try {
+      return await _files.locked(directory, (dir) async {
+        final current = _load(dir);
+        final local = transientState;
+        bool matches(DeviceState state) =>
+            state.authGeneration == expected.authGeneration &&
+            state.session?.userId == expected.session?.userId &&
+            state.session?.sessionId == expected.session?.sessionId;
+        if (blocked ||
+            !matches(current) ||
+            (local != null && !matches(local))) {
+          throw const ClientError('unauthenticated');
+        }
+        if (local != null ||
+            current.authTransitionUnknown ||
+            current.refreshSent) {
+          return withoutCache();
+        }
+        return update(
+          current,
+          () => _files.readBounded(dir, readCacheFile, readCacheByteLimit),
+          (bytes) => _files.writeAtomic(dir, readCacheFile, bytes),
+        );
+      }, root: _root);
+    } on ClientError catch (error) {
+      if (const {
+        'failed_precondition',
+        'resource_exhausted',
+        'data_loss',
+        'unimplemented',
+      }.contains(error.code)) {
+        throw offlineStorageFailure(error);
+      }
+      rethrow;
+    }
+  }
+
   void _write(int dir, DeviceState current, DeviceState next) {
+    if (next.session != null &&
+        next.session!.userId != current.session?.userId) {
+      _files.remove(dir, readCacheFile);
+    }
     try {
       _files.writeAtomic(
         dir,

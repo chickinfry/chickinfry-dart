@@ -1,15 +1,24 @@
 import 'device/bridge.dart';
 import 'errors.dart';
 import 'http.dart';
+import 'offline_read.dart';
 
 /// Binds generated clients to their pending signup without duplicating device state.
-final class SignupBinding implements PublicTransport {
+final class SignupBinding implements PublicTransport, OfflineReadTransport {
   SignupBinding(this._transport);
 
   final Transport _transport;
   ({String attempt, String email})? _signup;
   int _logoutGeneration = 0;
   final _emailGenerations = <String, int>{};
+
+  @override
+  Future<T> readOffline<T>(
+    String operation,
+    Map<String, Object?> input,
+    OfflineReadDefinition definition,
+    T Function(Object?, ReadMetadata) decode,
+  ) => invokeOffline(_transport, operation, input, definition, decode);
 
   static Future<T> decode<T>(
     Transport transport,
