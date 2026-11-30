@@ -567,10 +567,11 @@ final class SessionUser {
 
 /// A verified business session for the current request.
 final class Session {
-  const Session(this.id, this.user);
+  const Session(this.id, this.user, {this.authenticatedAt});
 
   final String id;
   final SessionUser user;
+  final String? authenticatedAt;
 }
 
 /// The public user snapshot supplied during a host signup callback.
@@ -616,11 +617,18 @@ Session? _decodeVerifiedSession(Object? value) {
   final frame = _object(value, 2);
   _validateVersion(frame);
   if (frame.containsKey('session') && frame['session'] == null) return null;
-  final session = _object(frame['session'], 2);
+  final sessionValue = frame['session'];
+  final hasAuthenticatedAt =
+      sessionValue is Map<String, Object?> &&
+      sessionValue.containsKey('authenticatedAt');
+  final session = _object(sessionValue, hasAuthenticatedAt ? 3 : 2);
   final user = _object(session['user'], 2);
   return Session(
     _string(session, 'id'),
     SessionUser(_string(user, 'id'), _string(user, 'email')),
+    authenticatedAt: session['authenticatedAt'] == null
+        ? null
+        : _string(session, 'authenticatedAt'),
   );
 }
 

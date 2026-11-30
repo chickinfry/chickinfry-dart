@@ -142,6 +142,7 @@ final class AppAuthActionTokensRepository {
 
 const _appAuthDeviceRequestsTable = TableDefinition('app_auth_device_requests', ['id', ], [
   ColumnDefinition('approved_at', 'timestamp', nullable: true, optional: true),
+  ColumnDefinition('authenticated_at', 'timestamp', nullable: true, optional: true),
   ColumnDefinition('consumed_at', 'timestamp', nullable: true, optional: true),
   ColumnDefinition('created_at', 'timestamp', nullable: false, optional: true),
   ColumnDefinition('device_code_hash', 'string', nullable: false, optional: false),
@@ -155,8 +156,9 @@ const _appAuthDeviceRequestsTable = TableDefinition('app_auth_device_requests', 
 ]);
 
 final class AppAuthDeviceRequestsRow {
-  const AppAuthDeviceRequestsRow({ required this.approvedAt, required this.consumedAt, required this.createdAt, required this.deviceCodeHash, required this.deviceName, required this.expiresAt, required this.id, required this.lastPolledAt, required this.status, required this.userCodeHash, required this.userId, });
+  const AppAuthDeviceRequestsRow({ required this.approvedAt, required this.authenticatedAt, required this.consumedAt, required this.createdAt, required this.deviceCodeHash, required this.deviceName, required this.expiresAt, required this.id, required this.lastPolledAt, required this.status, required this.userCodeHash, required this.userId, });
   final String? approvedAt;
+  final String? authenticatedAt;
   final String? consumedAt;
   final String createdAt;
   final String deviceCodeHash;
@@ -170,8 +172,9 @@ final class AppAuthDeviceRequestsRow {
 }
 
 final class AppAuthDeviceRequestsInsert {
-  const AppAuthDeviceRequestsInsert({ this.approvedAt = const Value<String?>.absent(), this.consumedAt = const Value<String?>.absent(), this.createdAt = const Value<String>.absent(), required this.deviceCodeHash, this.deviceName = const Value<String?>.absent(), required this.expiresAt, this.id = const Value<String>.absent(), this.lastPolledAt = const Value<String?>.absent(), this.status = const Value<String>.absent(), required this.userCodeHash, this.userId = const Value<String?>.absent(), });
+  const AppAuthDeviceRequestsInsert({ this.approvedAt = const Value<String?>.absent(), this.authenticatedAt = const Value<String?>.absent(), this.consumedAt = const Value<String?>.absent(), this.createdAt = const Value<String>.absent(), required this.deviceCodeHash, this.deviceName = const Value<String?>.absent(), required this.expiresAt, this.id = const Value<String>.absent(), this.lastPolledAt = const Value<String?>.absent(), this.status = const Value<String>.absent(), required this.userCodeHash, this.userId = const Value<String?>.absent(), });
   final Value<String?> approvedAt;
+  final Value<String?> authenticatedAt;
   final Value<String?> consumedAt;
   final Value<String> createdAt;
   final String deviceCodeHash;
@@ -184,6 +187,7 @@ final class AppAuthDeviceRequestsInsert {
   final Value<String?> userId;
   Map<String, Object?> _encode() => {
     if (approvedAt.isPresent) 'approved_at': approvedAt.value,
+    if (authenticatedAt.isPresent) 'authenticated_at': authenticatedAt.value,
     if (consumedAt.isPresent) 'consumed_at': consumedAt.value,
     if (createdAt.isPresent) 'created_at': createdAt.value,
     'device_code_hash': deviceCodeHash,
@@ -198,8 +202,9 @@ final class AppAuthDeviceRequestsInsert {
 }
 
 final class AppAuthDeviceRequestsUpdate {
-  const AppAuthDeviceRequestsUpdate({ this.approvedAt = const Value<String?>.absent(), this.consumedAt = const Value<String?>.absent(), this.createdAt = const Value<String>.absent(), this.deviceCodeHash = const Value<String>.absent(), this.deviceName = const Value<String?>.absent(), this.expiresAt = const Value<String>.absent(), this.lastPolledAt = const Value<String?>.absent(), this.status = const Value<String>.absent(), this.userCodeHash = const Value<String>.absent(), this.userId = const Value<String?>.absent(), });
+  const AppAuthDeviceRequestsUpdate({ this.approvedAt = const Value<String?>.absent(), this.authenticatedAt = const Value<String?>.absent(), this.consumedAt = const Value<String?>.absent(), this.createdAt = const Value<String>.absent(), this.deviceCodeHash = const Value<String>.absent(), this.deviceName = const Value<String?>.absent(), this.expiresAt = const Value<String>.absent(), this.lastPolledAt = const Value<String?>.absent(), this.status = const Value<String>.absent(), this.userCodeHash = const Value<String>.absent(), this.userId = const Value<String?>.absent(), });
   final Value<String?> approvedAt;
+  final Value<String?> authenticatedAt;
   final Value<String?> consumedAt;
   final Value<String> createdAt;
   final Value<String> deviceCodeHash;
@@ -211,6 +216,7 @@ final class AppAuthDeviceRequestsUpdate {
   final Value<String?> userId;
   Map<String, Object?> _encode() => {
     if (approvedAt.isPresent) 'approved_at': approvedAt.value,
+    if (authenticatedAt.isPresent) 'authenticated_at': authenticatedAt.value,
     if (consumedAt.isPresent) 'consumed_at': consumedAt.value,
     if (createdAt.isPresent) 'created_at': createdAt.value,
     if (deviceCodeHash.isPresent) 'device_code_hash': deviceCodeHash.value,
@@ -238,6 +244,7 @@ final class AppAuthDeviceRequestsPrimaryKey {
 final class AppAuthDeviceRequestsColumns {
   const AppAuthDeviceRequestsColumns();
   final Field<String?> approvedAt = const Field<String?>('app_auth_device_requests', ColumnDefinition('approved_at', 'timestamp', nullable: true, optional: true));
+  final Field<String?> authenticatedAt = const Field<String?>('app_auth_device_requests', ColumnDefinition('authenticated_at', 'timestamp', nullable: true, optional: true));
   final Field<String?> consumedAt = const Field<String?>('app_auth_device_requests', ColumnDefinition('consumed_at', 'timestamp', nullable: true, optional: true));
   final Field<String> createdAt = const Field<String>('app_auth_device_requests', ColumnDefinition('created_at', 'timestamp', nullable: false, optional: true));
   final Field<String> deviceCodeHash = const Field<String>('app_auth_device_requests', ColumnDefinition('device_code_hash', 'string', nullable: false, optional: false));
@@ -254,7 +261,7 @@ final class AppAuthDeviceRequestsRepository {
   AppAuthDeviceRequestsRepository(DatabaseConnection connection) : _repository = Repository(connection, _appAuthDeviceRequestsTable);
   final Repository _repository;
   final columns = const AppAuthDeviceRequestsColumns();
-  AppAuthDeviceRequestsRow _decode(Map<String, Object?> row) => AppAuthDeviceRequestsRow(approvedAt: row['approved_at'] as String?, consumedAt: row['consumed_at'] as String?, createdAt: row['created_at'] as String, deviceCodeHash: row['device_code_hash'] as String, deviceName: row['device_name'] as String?, expiresAt: row['expires_at'] as String, id: row['id'] as String, lastPolledAt: row['last_polled_at'] as String?, status: row['status'] as String, userCodeHash: row['user_code_hash'] as String, userId: row['user_id'] as String?, );
+  AppAuthDeviceRequestsRow _decode(Map<String, Object?> row) => AppAuthDeviceRequestsRow(approvedAt: row['approved_at'] as String?, authenticatedAt: row['authenticated_at'] as String?, consumedAt: row['consumed_at'] as String?, createdAt: row['created_at'] as String, deviceCodeHash: row['device_code_hash'] as String, deviceName: row['device_name'] as String?, expiresAt: row['expires_at'] as String, id: row['id'] as String, lastPolledAt: row['last_polled_at'] as String?, status: row['status'] as String, userCodeHash: row['user_code_hash'] as String, userId: row['user_id'] as String?, );
   Future<AppAuthDeviceRequestsRow> insert(AppAuthDeviceRequestsInsert input) async => _decode(await _repository.insert(input._encode()));
   Future<AppAuthDeviceRequestsRow?> findById(AppAuthDeviceRequestsPrimaryKey key) async {
     final row = await _repository.findById(key._encode());
@@ -792,6 +799,7 @@ final class AppAuthRefreshTokensRepository {
 }
 
 const _appAuthSessionsTable = TableDefinition('app_auth_sessions', ['id', ], [
+  ColumnDefinition('authenticated_at', 'timestamp', nullable: true, optional: true),
   ColumnDefinition('created_at', 'timestamp', nullable: false, optional: true),
   ColumnDefinition('expires_at', 'timestamp', nullable: false, optional: false),
   ColumnDefinition('first_login_at', 'timestamp', nullable: true, optional: true),
@@ -805,7 +813,8 @@ const _appAuthSessionsTable = TableDefinition('app_auth_sessions', ['id', ], [
 ]);
 
 final class AppAuthSessionsRow {
-  const AppAuthSessionsRow({ required this.createdAt, required this.expiresAt, required this.firstLoginAt, required this.id, required this.lastRenewedAt, required this.revokedAt, required this.tokenHash, required this.transport, required this.userId, required this.userSessionVersion, });
+  const AppAuthSessionsRow({ required this.authenticatedAt, required this.createdAt, required this.expiresAt, required this.firstLoginAt, required this.id, required this.lastRenewedAt, required this.revokedAt, required this.tokenHash, required this.transport, required this.userId, required this.userSessionVersion, });
+  final String? authenticatedAt;
   final String createdAt;
   final String expiresAt;
   final String? firstLoginAt;
@@ -819,7 +828,8 @@ final class AppAuthSessionsRow {
 }
 
 final class AppAuthSessionsInsert {
-  const AppAuthSessionsInsert({ this.createdAt = const Value<String>.absent(), required this.expiresAt, this.firstLoginAt = const Value<String?>.absent(), this.id = const Value<String>.absent(), this.lastRenewedAt = const Value<String?>.absent(), this.revokedAt = const Value<String?>.absent(), required this.tokenHash, this.transport = const Value<String>.absent(), required this.userId, required this.userSessionVersion, });
+  const AppAuthSessionsInsert({ this.authenticatedAt = const Value<String?>.absent(), this.createdAt = const Value<String>.absent(), required this.expiresAt, this.firstLoginAt = const Value<String?>.absent(), this.id = const Value<String>.absent(), this.lastRenewedAt = const Value<String?>.absent(), this.revokedAt = const Value<String?>.absent(), required this.tokenHash, this.transport = const Value<String>.absent(), required this.userId, required this.userSessionVersion, });
+  final Value<String?> authenticatedAt;
   final Value<String> createdAt;
   final String expiresAt;
   final Value<String?> firstLoginAt;
@@ -831,6 +841,7 @@ final class AppAuthSessionsInsert {
   final String userId;
   final int userSessionVersion;
   Map<String, Object?> _encode() => {
+    if (authenticatedAt.isPresent) 'authenticated_at': authenticatedAt.value,
     if (createdAt.isPresent) 'created_at': createdAt.value,
     'expires_at': expiresAt,
     if (firstLoginAt.isPresent) 'first_login_at': firstLoginAt.value,
@@ -845,7 +856,8 @@ final class AppAuthSessionsInsert {
 }
 
 final class AppAuthSessionsUpdate {
-  const AppAuthSessionsUpdate({ this.createdAt = const Value<String>.absent(), this.expiresAt = const Value<String>.absent(), this.firstLoginAt = const Value<String?>.absent(), this.lastRenewedAt = const Value<String?>.absent(), this.revokedAt = const Value<String?>.absent(), this.tokenHash = const Value<String>.absent(), this.transport = const Value<String>.absent(), this.userId = const Value<String>.absent(), this.userSessionVersion = const Value<int>.absent(), });
+  const AppAuthSessionsUpdate({ this.authenticatedAt = const Value<String?>.absent(), this.createdAt = const Value<String>.absent(), this.expiresAt = const Value<String>.absent(), this.firstLoginAt = const Value<String?>.absent(), this.lastRenewedAt = const Value<String?>.absent(), this.revokedAt = const Value<String?>.absent(), this.tokenHash = const Value<String>.absent(), this.transport = const Value<String>.absent(), this.userId = const Value<String>.absent(), this.userSessionVersion = const Value<int>.absent(), });
+  final Value<String?> authenticatedAt;
   final Value<String> createdAt;
   final Value<String> expiresAt;
   final Value<String?> firstLoginAt;
@@ -856,6 +868,7 @@ final class AppAuthSessionsUpdate {
   final Value<String> userId;
   final Value<int> userSessionVersion;
   Map<String, Object?> _encode() => {
+    if (authenticatedAt.isPresent) 'authenticated_at': authenticatedAt.value,
     if (createdAt.isPresent) 'created_at': createdAt.value,
     if (expiresAt.isPresent) 'expires_at': expiresAt.value,
     if (firstLoginAt.isPresent) 'first_login_at': firstLoginAt.value,
@@ -884,6 +897,7 @@ final class AppAuthSessionsPrimaryKey {
 
 final class AppAuthSessionsColumns {
   const AppAuthSessionsColumns();
+  final Field<String?> authenticatedAt = const Field<String?>('app_auth_sessions', ColumnDefinition('authenticated_at', 'timestamp', nullable: true, optional: true));
   final Field<String> createdAt = const Field<String>('app_auth_sessions', ColumnDefinition('created_at', 'timestamp', nullable: false, optional: true));
   final Field<String> expiresAt = const Field<String>('app_auth_sessions', ColumnDefinition('expires_at', 'timestamp', nullable: false, optional: false));
   final Field<String?> firstLoginAt = const Field<String?>('app_auth_sessions', ColumnDefinition('first_login_at', 'timestamp', nullable: true, optional: true));
@@ -900,7 +914,7 @@ final class AppAuthSessionsRepository {
   AppAuthSessionsRepository(DatabaseConnection connection) : _repository = Repository(connection, _appAuthSessionsTable);
   final Repository _repository;
   final columns = const AppAuthSessionsColumns();
-  AppAuthSessionsRow _decode(Map<String, Object?> row) => AppAuthSessionsRow(createdAt: row['created_at'] as String, expiresAt: row['expires_at'] as String, firstLoginAt: row['first_login_at'] as String?, id: row['id'] as String, lastRenewedAt: row['last_renewed_at'] as String?, revokedAt: row['revoked_at'] as String?, tokenHash: row['token_hash'] as String, transport: row['transport'] as String, userId: row['user_id'] as String, userSessionVersion: row['user_session_version'] as int, );
+  AppAuthSessionsRow _decode(Map<String, Object?> row) => AppAuthSessionsRow(authenticatedAt: row['authenticated_at'] as String?, createdAt: row['created_at'] as String, expiresAt: row['expires_at'] as String, firstLoginAt: row['first_login_at'] as String?, id: row['id'] as String, lastRenewedAt: row['last_renewed_at'] as String?, revokedAt: row['revoked_at'] as String?, tokenHash: row['token_hash'] as String, transport: row['transport'] as String, userId: row['user_id'] as String, userSessionVersion: row['user_session_version'] as int, );
   Future<AppAuthSessionsRow> insert(AppAuthSessionsInsert input) async => _decode(await _repository.insert(input._encode()));
   Future<AppAuthSessionsRow?> findById(AppAuthSessionsPrimaryKey key) async {
     final row = await _repository.findById(key._encode());

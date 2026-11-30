@@ -12,6 +12,7 @@ Map<String, Object?> verified(int number) => {
   'version': 1,
   'session': {
     'id': 'session-$number',
+    'authenticatedAt': number == 1 ? '2026-11-29T10:00:00.000Z' : null,
     'user': {'id': 'user-$number', 'email': 'u$number@example.test'},
   },
 };
@@ -60,6 +61,7 @@ void main() {
           'session': session.id,
           'user': session.user.id,
           'email': session.user.email,
+          'authenticatedAt': session.authenticatedAt,
         };
       }
 
@@ -109,6 +111,7 @@ void main() {
           'session': 'session-$number',
           'user': 'user-$number',
           'email': 'u$number@example.test',
+          'authenticatedAt': number == 1 ? '2026-11-29T10:00:00.000Z' : null,
         });
       }
       expect(
