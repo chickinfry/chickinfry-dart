@@ -269,6 +269,9 @@ final class HttpTransport implements PublicTransport {
       }
       return existing.result.future;
     }
+    if (_uncertain[key]?.contains(expected) ?? false) {
+      return Future.error(const ClientError('unauthenticated'));
+    }
     final flight = _RefreshFlight(expected);
     _refreshes[key] = flight;
     if (conformanceEnabled) startRefreshObservation(flight, expected);

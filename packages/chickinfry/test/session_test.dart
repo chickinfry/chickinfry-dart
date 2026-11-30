@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:chickinfry/chickinfry.dart';
+import 'package:chickinfry/src/http.dart' show realtimeSession;
 import 'package:chickinfry/src/http_client_io.dart' as native;
 import 'package:chickinfry/src/testing/conformance.dart';
 import 'package:test/test.dart';
@@ -1181,6 +1182,13 @@ void main() {
         expect(refreshes, 1);
         expect(record.value == credentials(), isTrue);
         expect(record.deletions, 0);
+        final renewal = realtimeSession(first)!;
+        await expectLater(
+          renewal.renew(record.value!),
+          throwsA(clientFailure('unauthenticated')),
+        );
+        expect(refreshes, 1);
+
         if (conformanceEnabled) {
           expect(
             contexts.map((call) => call.httpAttempts),

@@ -89,6 +89,7 @@ final class RealtimeTrial {
       invalidArgs();
 
     final probe = RealtimeProbe(
+      queueCapacity: 512,
       endpoint: (value) {
         if (value != 'ws://${address.authority}/realtime') invalidArgs();
         return value as String;

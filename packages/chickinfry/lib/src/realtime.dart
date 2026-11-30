@@ -112,6 +112,7 @@ final class RealtimeProbe {
     this.inspect,
     this.dispatch,
     this.control,
+    this.queueCapacity = 256,
   });
 
   final String Function(Object?) endpoint;
@@ -119,6 +120,7 @@ final class RealtimeProbe {
   final void Function(Map<String, int> Function())? inspect;
   final void Function(String, void Function())? dispatch;
   final void Function(void Function())? control;
+  final int queueCapacity;
 }
 
 final class _Connection {
@@ -170,6 +172,7 @@ final class _Subscription implements RealtimeSubscription {
   _Connection? _connection;
   _Recovery? _recovery;
   Timer? _deadline, _retry, _renewal;
+  int _retryDelayMs = 500;
   bool _firstReady = false, _callbackRunning = false, _pumpScheduled = false;
   bool _renewing = false;
   String _last = '';
@@ -389,6 +392,7 @@ final class _Subscription implements RealtimeSubscription {
             probe?.point?.call('recovered');
           }
           current.prepared = true;
+          _retryDelayMs = 500;
           _firstReady = true;
           _deadline?.cancel();
           _deadline = null;
@@ -412,7 +416,7 @@ final class _Subscription implements RealtimeSubscription {
           final expected = _queue.isEmpty
               ? _recovery?.cursor ?? _last
               : _queue.last.cursor;
-          final full = _queue.length >= (probe == null ? 256 : 512);
+          final full = _queue.length >= (probe?.queueCapacity ?? 256);
           if (previous != expected || full) {
             if (full) probe?.point?.call('overflow');
             _gap(cursor as String);
@@ -445,7 +449,6 @@ final class _Subscription implements RealtimeSubscription {
   }
 
   Future<void> _run() async {
-    var backoff = 500;
     while (_active) {
       try {
         final response = await transport.invoke('realtime.ticket', const {});
@@ -459,7 +462,6 @@ final class _Subscription implements RealtimeSubscription {
         final address = Uri.parse(endpoint)
             .replace(queryParameters: {'ticket': response['ticket'] as String});
         await _connect(address);
-        backoff = 500;
       } catch (error) {
         if (!_active) return;
         final retry = switch (error) {
@@ -480,9 +482,9 @@ final class _Subscription implements RealtimeSubscription {
       }
       if (!_active) return;
       final delay = Completer<void>();
-      _retry = Timer(Duration(milliseconds: backoff), delay.complete);
+      _retry = Timer(Duration(milliseconds: _retryDelayMs), delay.complete);
       await Future.any([delay.future, _stopped.future]);
-      backoff = min(backoff * 2, 5000);
+      _retryDelayMs = min(_retryDelayMs * 2, 5000);
     }
   }
 
