@@ -22,6 +22,13 @@ typedef DatabaseCall = Future<Map<String, Object?>> Function(
   Map<String, Object?> frame,
 );
 
+/// Row lock held by a read until its transaction ends.
+enum RowLock {
+  /// PostgreSQL `FOR SHARE`: concurrent shared reads proceed, conflicting
+  /// updates and deletes wait.
+  share,
+}
+
 DatabaseConnection borrowedAuthConnection(DatabaseCall call, int lease) {
   if (lease <= 0 || lease > 9007199254740991) {
     throw const DatabaseError('invalid_host_call');
@@ -41,6 +48,8 @@ final class DatabaseConnection {
   final DatabaseCall _call;
   final int? _lease;
   final bool _borrowed;
+  // Set only when the host's begin reply advertises PostgreSQL row locks.
+  bool _supportsShareLock = false;
   bool _closed = false;
   bool _transaction = false;
 
@@ -56,14 +65,24 @@ final class DatabaseConnection {
     String? sql,
     List<Object?>? params,
   ]) async {
-    _check();
-    final result = await _call({
+    final result = await _send({
       'op': op,
       if (_lease != null) 'lease': _lease,
       'sql': ?sql,
       'params': ?params,
     });
+    _throwIfError(result);
+    return result;
+  }
+
+  Future<Map<String, Object?>> _send(Map<String, Object?> frame) async {
     _check();
+    final result = await _call(frame);
+    _check();
+    return result;
+  }
+
+  static void _throwIfError(Map<String, Object?> result) {
     if (result.containsKey('error')) {
       final code = result['error'];
       throw DatabaseError(
@@ -75,7 +94,6 @@ final class DatabaseConnection {
             : 'database_failed',
       );
     }
-    return result;
   }
 
   Future<List<Map<String, Object?>>> _query(
@@ -103,7 +121,14 @@ final class DatabaseConnection {
     _transaction = true;
     DatabaseConnection? transaction;
     try {
-      final result = await _invoke('begin');
+      var result = await _send({'op': 'begin', 'includeCapabilities': true});
+      // Only an explicit rejection guarantees that the host did not open a transaction.
+      final requestedCapabilities =
+          !(result.length == 1 && result['error'] == 'invalid_host_call');
+      if (!requestedCapabilities) {
+        result = await _send({'op': 'begin'});
+      }
+      if (result.length == 1) _throwIfError(result);
       final lease = result['lease'];
       if (lease is! int || lease <= 0 || lease > 9007199254740991) {
         throw const DatabaseError('database_failed');
@@ -111,6 +136,14 @@ final class DatabaseConnection {
       transaction = DatabaseConnection._(_call, lease);
       late T value;
       try {
+        final supportsShareLock = result['supportsShareLock'];
+        if (result.length != 1 &&
+            !(requestedCapabilities &&
+                result.length == 2 &&
+                supportsShareLock is bool)) {
+          throw const DatabaseError('database_failed');
+        }
+        transaction._supportsShareLock = supportsShareLock == true;
         value = await work(transaction);
       } catch (_) {
         transaction.close();
@@ -333,16 +366,21 @@ final class Repository {
   Future<Map<String, Object?>> upsert(Map<String, Object?> input) =>
       _insert(input, upsert: true);
 
-  Future<Map<String, Object?>> _insert(
-    Map<String, Object?> input, {
-    bool upsert = false,
-  }) async {
+  Map<String, Object?> _insertValues(Map<String, Object?> input) {
     final values = _values(input);
     for (final column in _table.columns) {
       if (!column.optional && !values.containsKey(column.name)) {
         throw ArgumentError('Required column is missing.');
       }
     }
+    return values;
+  }
+
+  Future<Map<String, Object?>> _insert(
+    Map<String, Object?> input, {
+    bool upsert = false,
+  }) async {
+    final values = _insertValues(input);
     final params = values.values.toList();
     final clause = values.isEmpty
         ? 'DEFAULT VALUES'
@@ -368,11 +406,69 @@ final class Repository {
     )).single;
   }
 
-  Future<Map<String, Object?>?> findById(Map<String, Object?> key) async {
+  /// Inserts [rows] in one statement without returning them.
+  ///
+  /// Omitted optional columns use their database defaults and an explicit
+  /// `null` is stored as `NULL`. An empty list performs no database call.
+  Future<void> insertMany(List<Map<String, Object?>> rows) async {
+    if (rows.isEmpty) return;
+    final params = <Object?>[];
+    final tuples = rows.map((input) {
+      final values = _insertValues(input);
+      final placeholders = _table.columns.map((column) {
+        if (!values.containsKey(column.name)) return 'DEFAULT';
+        // PostgreSQL's wire protocol caps one statement at 65535 bound values.
+        if (params.length == 65535) {
+          throw ArgumentError('Too many values for one insert.');
+        }
+        params.add(values[column.name]);
+        return '\$${params.length}';
+      });
+      return '(${placeholders.join(', ')})';
+    }).toList();
+    await _connection._query(
+      'INSERT INTO $_name ($_columns) VALUES ${tuples.join(', ')}',
+      params,
+    );
+  }
+
+  /// Counts rows matching [where], or all rows when it is omitted.
+  Future<int> count({Filter? where}) async {
+    final params = <Object?>[];
+    var sql = 'SELECT count(*)::text AS count FROM $_name';
+    if (where != null) sql += ' WHERE ${where._sql(_table.name, params)}';
+    final rows = await _connection._query(sql, params);
+    final count = rows.length == 1 && rows.single.length == 1
+        ? rows.single['count']
+        : null;
+    // Exact in every SDK language, including JavaScript numbers.
+    if (count is! String ||
+        !RegExp(r'^\d{1,16}$').hasMatch(count) ||
+        BigInt.parse(count) > BigInt.from(9007199254740991)) {
+      throw const DatabaseError('database_failed');
+    }
+    return int.parse(count);
+  }
+
+  String _lock(RowLock? lock) {
+    if (lock == null) return '';
+    if (!_connection._supportsShareLock) {
+      throw StateError(
+        'Share locks require a PostgreSQL transaction that supports them.',
+      );
+    }
+    return ' FOR SHARE';
+  }
+
+  Future<Map<String, Object?>?> findById(
+    Map<String, Object?> key, {
+    RowLock? lock,
+  }) async {
     final params = <Object?>[];
     final where = _key(key, params);
+    final locking = _lock(lock);
     final rows = await _run(
-      'SELECT $_columns FROM $_name WHERE $where',
+      'SELECT $_columns FROM $_name WHERE $where$locking',
       params,
     );
     return rows.isEmpty ? null : rows.single;
@@ -383,6 +479,7 @@ final class Repository {
     List<Order> orderBy = const [],
     int? limit,
     int? offset,
+    RowLock? lock,
   }) {
     for (final value in [limit, offset]) {
       if (value != null && (value < 0 || value > 9007199254740991)) {
@@ -404,6 +501,7 @@ final class Repository {
       params.add(offset);
       sql += ' OFFSET \$${params.length}';
     }
+    sql += _lock(lock);
     return _run(sql, params);
   }
 

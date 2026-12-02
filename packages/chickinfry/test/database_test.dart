@@ -233,6 +233,248 @@ void main() {
     }
     expect(frames, isEmpty);
   });
+  test(
+    'count aggregates with a typed filter and rejects inexact results',
+    () async {
+      final frames = <Map<String, Object?>>[];
+      Object? reply = '2';
+      final repository = Repository(
+        DatabaseConnection((frame) async {
+          frames.add(frame);
+          return {
+            'rows': [
+              {'count': reply},
+            ],
+          };
+        }),
+        table,
+      );
+      expect(await repository.count(where: name.eq('x')), 2);
+      expect(
+        frames.last['sql'],
+        'SELECT count(*)::text AS count FROM "records" WHERE "name" = \$1',
+      );
+      expect(frames.last['params'], ['x']);
+      reply = '9007199254740991';
+      expect(await repository.count(), 9007199254740991);
+      expect(
+        frames.last['sql'],
+        'SELECT count(*)::text AS count FROM "records"',
+      );
+      for (final invalid in <Object?>['9007199254740992', 2, '-1', null]) {
+        reply = invalid;
+        await expectLater(
+          repository.count(),
+          throwsA(
+            isA<DatabaseError>().having(
+              (e) => e.code,
+              'code',
+              'database_failed',
+            ),
+          ),
+        );
+      }
+      frames.clear();
+      await expectLater(
+        repository.count(
+          where: const Field<String>(
+            'other',
+            ColumnDefinition('name', 'string'),
+          ).eq('x'),
+        ),
+        throwsArgumentError,
+      );
+      expect(frames, isEmpty);
+    },
+  );
+  test('insertMany writes one statement with defaults, nulls and the bound-value limit', () async {
+    final frames = <Map<String, Object?>>[];
+    final repository = Repository(
+      DatabaseConnection((frame) async {
+        frames.add(frame);
+        return {'rows': <Object?>[]};
+      }),
+      table,
+    );
+    await repository.insertMany([]);
+    expect(frames, isEmpty);
+    await repository.insertMany([
+      {'id': id, 'part': 1, 'name': 'a'},
+      {'id': id, 'part': 2, 'name': 'b', 'note': null},
+    ]);
+    expect(
+      frames.single['sql'],
+      'INSERT INTO "records" ("id", "part", "name", "note") VALUES (\$1, \$2, \$3, DEFAULT), (\$4, \$5, \$6, \$7)',
+    );
+    expect(frames.single['params'], [id, 1, 'a', id, 2, 'b', null]);
+    // Three bound values per row: 21845 rows fill the 65535-value limit.
+    final rows = List.filled(21845, <String, Object?>{
+      'id': id,
+      'part': 1,
+      'name': 'x',
+    });
+    await repository.insertMany(rows);
+    expect((frames.last['params'] as List).length, 65535);
+    frames.clear();
+    for (final invalid in <List<Map<String, Object?>>>[
+      [...rows, rows.first],
+      [
+        {'id': id, 'part': 1, 'name': 'x'},
+        {'id': id, 'part': 1},
+      ],
+      [
+        {'id': id, 'part': 1, 'name': 'x', 'unknown': 1},
+      ],
+    ]) {
+      await expectLater(repository.insertMany(invalid), throwsArgumentError);
+    }
+    expect(frames, isEmpty);
+  });
+  test('share locks run only in transactions that advertise them', () async {
+    final frames = <Map<String, Object?>>[];
+    var advertise = false;
+    final connection = DatabaseConnection((frame) async {
+      frames.add(frame);
+      if (frame['op'] == 'begin') {
+        // A legacy host rejects unknown begin fields and replies only {lease}.
+        if (!advertise && frame.length != 1) {
+          return {'error': 'invalid_host_call'};
+        }
+        return {'lease': 3, if (advertise) 'supportsShareLock': true};
+      }
+      return {'rows': <Object?>[]};
+    });
+    final key = {'id': id, 'part': 1};
+    await expectLater(
+      Repository(connection, table).findById(key, lock: RowLock.share),
+      throwsStateError,
+    );
+    expect(
+      () => Repository(connection, table).findMany(lock: RowLock.share),
+      throwsStateError,
+    );
+    await connection.transaction((tx) async {
+      await expectLater(
+        Repository(tx, table).findById(key, lock: RowLock.share),
+        throwsStateError,
+      );
+    });
+    expect(frames.map((frame) => frame['op']), ['begin', 'begin', 'commit']);
+    expect(frames[0], {'op': 'begin', 'includeCapabilities': true});
+    expect(frames[1], {'op': 'begin'});
+    frames.clear();
+    advertise = true;
+    await connection.transaction((tx) async {
+      final repository = Repository(tx, table);
+      await repository.findById(key, lock: RowLock.share);
+      await repository.findMany(
+        where: part.eq(1),
+        limit: 1,
+        lock: RowLock.share,
+      );
+      await repository.findById(key);
+    });
+    expect(
+      frames
+          .where((frame) => frame['op'] == 'exec')
+          .map((frame) => frame['sql']),
+      [
+        'SELECT "id", "part", "name", "note" FROM "records" WHERE "id" = \$1 AND "part" = \$2 FOR SHARE',
+        'SELECT "id", "part", "name", "note" FROM "records" WHERE "part" = \$1 LIMIT \$2 FOR SHARE',
+        'SELECT "id", "part", "name", "note" FROM "records" WHERE "id" = \$1 AND "part" = \$2',
+      ],
+    );
+  });
+  test(
+    'capability begin retries only an explicit invalid_host_call reply',
+    () async {
+      final failures = <Future<Map<String, Object?>> Function()>[
+        () async => {'error': 'database_failed'},
+        () async => {'error': 'unexpected'},
+        () async => {'lease': 'invalid'},
+        () async => throw StateError('transport lost'),
+        () async => throw const DatabaseError('invalid_host_call'),
+      ];
+      for (final failure in failures) {
+        var begins = 0;
+        final connection = DatabaseConnection((frame) {
+          begins++;
+          return failure();
+        });
+        await expectLater(
+          connection.transaction((_) async {}),
+          throwsA(anyOf(isA<DatabaseError>(), isStateError)),
+        );
+        expect(begins, 1);
+      }
+    },
+  );
+  test(
+    'mixed begin replies roll back without retrying or calling work',
+    () async {
+      for (final legacy in [false, true]) {
+        final frames = <Map<String, Object?>>[];
+        final connection = DatabaseConnection((frame) async {
+          frames.add(frame);
+          if (legacy && frame['includeCapabilities'] == true) {
+            return {'error': 'invalid_host_call'};
+          }
+          if (frame['op'] == 'begin') {
+            return {'error': 'invalid_host_call', 'lease': 7};
+          }
+          return {};
+        });
+        await expectLater(
+          connection.transaction(
+            (_) async => fail('Unexpected transaction work'),
+          ),
+          throwsA(
+            isA<DatabaseError>().having(
+              (error) => error.code,
+              'code',
+              'database_failed',
+            ),
+          ),
+        );
+        expect(frames, [
+          {'op': 'begin', 'includeCapabilities': true},
+          if (legacy) {'op': 'begin'},
+          {'op': 'rollback', 'lease': 7},
+        ]);
+      }
+    },
+  );
+  test(
+    'legacy begin rejects unrequested capabilities and rolls back',
+    () async {
+      final frames = <Map<String, Object?>>[];
+      final connection = DatabaseConnection((frame) async {
+        frames.add(frame);
+        if (frame['includeCapabilities'] == true) {
+          return {'error': 'invalid_host_call'};
+        }
+        if (frame['op'] == 'begin') {
+          return {'lease': 3, 'supportsShareLock': false};
+        }
+        return {};
+      });
+      await expectLater(
+        connection.transaction((_) async {}),
+        throwsA(
+          isA<DatabaseError>().having(
+            (error) => error.code,
+            'code',
+            'database_failed',
+          ),
+        ),
+      );
+      expect(frames, [
+        {'op': 'begin', 'includeCapabilities': true},
+        {'op': 'begin'},
+        {'op': 'rollback', 'lease': 3},
+      ]);
+    },
+  );
   test('timestamp preserves microseconds and normalizes offset; invalid dates fail', () {
     const timestamp = ColumnDefinition('at', 'timestamp');
     expect(
