@@ -15,3 +15,4 @@ export 'src/server/auth/policy.dart' show SessionPolicy;
 export 'src/server/vault.dart';
 export 'src/server/storage.dart';
 export 'src/server/realtime.dart';
+export 'src/server/counter_port.dart' show CounterPort;

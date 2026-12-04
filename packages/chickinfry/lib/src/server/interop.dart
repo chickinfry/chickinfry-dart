@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import '../errors.dart';
 import 'application.dart';
+import 'counter_port.dart';
 import 'database.dart';
 import 'realtime.dart';
 import 'secrets.dart';
@@ -31,6 +32,12 @@ RealtimeCall _requestRealtime(int rid) => (frame) async {
   return (jsonDecode(utf8.decode(Uint8List.fromList(result.toDart))) as Map)
       .cast<String, Object?>();
 };
+
+@JS('__chikDartCounter')
+external JSPromise<JSString> _counter(JSNumber request, JSString frame);
+
+CounterPort _requestCounter(JSNumber request) =>
+    (frame) async => (await _counter(request, frame.toJS).toDart).toDart;
 
 @JS('__chikDartStorage')
 external JSPromise<JSObject> _storage(
@@ -172,6 +179,11 @@ void runApplication(Application application) {
                     : null,
                 realtime: value['realtime'] == true && rid != null
                     ? _requestRealtime(rid)
+                    : null,
+                counter:
+                    const bool.fromEnvironment('chik.internal.counter_port') &&
+                        requestId != null
+                    ? _requestCounter(requestId)
                     : null,
                 log: rid == null ? null : _contextLog(rid),
               );

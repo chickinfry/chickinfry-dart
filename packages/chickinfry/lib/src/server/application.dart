@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import '../errors.dart';
+import 'counter_port.dart';
 import 'database.dart';
 import 'secrets.dart';
 import 'realtime.dart';
@@ -126,8 +127,30 @@ final class ServerResponse {
   final String body;
 }
 
+/// Host resources bound to the current request during context creation.
+final class RequestBindings {
+  const RequestBindings._({
+    required this.connection,
+    required this.secrets,
+    required this.log,
+    required this.vault,
+    required this.storage,
+    required this.realtime,
+    required this.counter,
+  });
+
+  final DatabaseConnection? connection;
+  final SecretValues? secrets;
+  final ContextLog? log;
+  final Vault? vault;
+  final StorageCall? storage;
+  final RealtimeCall? realtime;
+  final CounterPort? counter;
+}
+
 /// Executes generated dispatch after validating the shared HTTP boundary.
 final class Application {
+  /// When supplied, [requestContextFactory] takes precedence over [contextFactory].
   Application(
     Map<
       String,
@@ -135,6 +158,7 @@ final class Application {
     >
     operations, {
     this._contextFactory,
+    this._requestContextFactory,
     this._setup,
     this._authEnabled = false,
     this._isPublic,
@@ -156,6 +180,8 @@ final class Application {
     RealtimeCall?,
   )?
   _contextFactory;
+  final Context Function(ServerRequest, RequestBindings)?
+  _requestContextFactory;
   final Future<ApplicationOptions> Function()? _setup;
   final bool _authEnabled;
   final bool Function(String)? _isPublic;
@@ -192,6 +218,7 @@ final class Application {
     Vault? vault,
     StorageCall? storage,
     RealtimeCall? realtime,
+    CounterPort? counter,
     Object? authFrame = _absentHostAuth,
   }) async {
     try {
@@ -271,6 +298,18 @@ final class Application {
       }
       final output = await _capturePrint(log, () {
         final base =
+            _requestContextFactory?.call(
+              effectiveRequest,
+              RequestBindings._(
+                connection: connection,
+                secrets: secrets,
+                log: log,
+                vault: vault,
+                storage: storage,
+                realtime: realtime,
+                counter: counter,
+              ),
+            ) ??
             _contextFactory?.call(
               effectiveRequest,
               connection,
