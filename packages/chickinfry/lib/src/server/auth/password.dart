@@ -24,9 +24,15 @@ Uint8List _decodeHex(String hex) => Uint8List.fromList([
     int.parse(hex.substring(index, index + 2), radix: 16),
 ]);
 
-void validatePassword(String password) {
-  final runes = password.runes;
-  if (runes.length < 15 || utf8.encode(password).length > 1024) {
+void validatePasswordSize(String password) {
+  if (password.isEmpty || utf8.encode(password).length > 1024) {
+    throw const OperationError('invalid_input', 400);
+  }
+}
+
+void validateNewPassword(String password) {
+  validatePasswordSize(password);
+  if (password.runes.length < 8) {
     throw const OperationError('invalid_input', 400);
   }
 }

@@ -136,6 +136,7 @@ final class Authentication {
   }
 
   Future<Map<String, Object?>> _signup(String email, String password) async {
+    validateNewPassword(password);
     await _rateLimit('signup', email);
     final encoded = hashPassword(password);
     late AuthUser public;
@@ -167,6 +168,7 @@ final class Authentication {
   }
 
   Future<Map<String, Object?>> _signin(String email, String password) async {
+    validatePasswordSize(password);
     await _rateLimit('signin', email);
     final users = await _db.appAuthUsers.findMany(
       where: (c) => c.email.eq(email),
@@ -179,6 +181,59 @@ final class Authentication {
       _fail('invalid_credentials', 401);
     }
     return _db.transaction((db) => _issue(db, user));
+  }
+
+  Future<Map<String, Object?>> _resetPassword(
+    Object? token,
+    String password,
+  ) async {
+    validateNewPassword(password);
+    if (token is! String || !_validToken(token)) _fail('invalid_token', 400);
+    final tokenHash = _digest(token);
+    Filter redeemable(AppAuthActionTokensColumns columns, String cutoff) =>
+        Filter.and([
+          columns.tokenHash.eq(tokenHash),
+          columns.kind.eq('password_reset'),
+          columns.consumedAt.isNull(),
+          columns.expiresAt.gt(cutoff),
+        ]);
+
+    final candidates = await _db.appAuthActionTokens.findMany(
+      where: (columns) => redeemable(columns, _timestamp(DateTime.now())),
+      limit: 1,
+    );
+    final candidate = candidates.firstOrNull ?? _fail('invalid_token', 400);
+    final passwordHash = hashPassword(password);
+    await _db.transaction((db) async {
+      final key = AppAuthUsersPrimaryKey(id: candidate.userId);
+      // Lock the user first, matching the shared host's action-token lock order.
+      final user = await db.appAuthUsers.incrementIf(
+        key,
+        (columns) => columns.disabledAt.isNull(),
+        const AppAuthUsersIncrement(sessionVersion: Value(1)),
+        AppAuthUsersUpdate(passwordHash: Value(passwordHash)),
+      );
+      if (user == null) _fail('invalid_token', 400);
+
+      final now = _timestamp(DateTime.now());
+      final consumed = await db.appAuthActionTokens.updateIf(
+        AppAuthActionTokensPrimaryKey(id: candidate.id),
+        (columns) =>
+            Filter.and([redeemable(columns, now), columns.userId.eq(user.id)]),
+        AppAuthActionTokensUpdate(consumedAt: Value(now)),
+      );
+      if (consumed == null ||
+          !DateTime.parse(consumed.expiresAt).isAfter(DateTime.now())) {
+        _fail('invalid_token', 400);
+      }
+      if (user.emailVerifiedAt == null) {
+        await db.appAuthUsers.update(
+          key,
+          AppAuthUsersUpdate(emailVerifiedAt: Value(now)),
+        );
+      }
+    });
+    return {'accepted': true};
   }
 
   static Future<AppAuthRefreshTokensRow?> _latest(
@@ -363,10 +418,13 @@ final class Authentication {
         require(const ['email', 'password']);
         final email = normalizeEmail(input['email'] as String);
         final password = input['password'] as String;
-        validatePassword(password);
         result = await (operation == 'auth.signup'
             ? _signup(email, password)
             : _signin(email, password));
+      case 'auth.reset_password':
+        final password = input['password'];
+        if (password is! String) _fail('invalid_input', 400);
+        return _resetPassword(input['token'], password);
       case 'auth.refresh':
         require(const ['refresh_token']);
         result = await _refresh(input['refresh_token'] as String);
