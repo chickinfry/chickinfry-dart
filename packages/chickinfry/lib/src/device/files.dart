@@ -6,7 +6,7 @@ import 'dart:typed_data';
 import 'package:ffi/ffi.dart';
 
 import '../errors.dart';
-import 'store.dart' show devicePayloadLimit;
+import 'store.dart' show StorageRenameSyncFailure, devicePayloadLimit;
 
 String posixStatSymbol(Abi abi) => switch (abi) {
   Abi.macosX64 => r'fstat$INODE64',
@@ -493,7 +493,18 @@ class PosixFiles {
       }
       rename(dir, temporary, name);
       renamed = true;
-      syncDirectory(dir);
+      try {
+        syncDirectory(dir);
+      } on ClientError catch (error, stack) {
+        final StorageRenameSyncFailure cause = (
+          destination: name,
+          error: error,
+        );
+        Error.throwWithStackTrace(
+          ClientError(error.code, reason: error.reason, cause: cause),
+          stack,
+        );
+      }
     } finally {
       _close(fd);
       if (!renamed) {

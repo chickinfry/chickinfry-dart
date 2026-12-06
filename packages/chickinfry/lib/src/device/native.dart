@@ -9,6 +9,7 @@ import 'files.dart';
 import 'persist.dart';
 import 'read_cache.dart';
 import 'store.dart';
+import 'write_queue.dart';
 
 String resolveDirectory(String directory) {
   if (directory.isEmpty || directory.contains('\x00')) {
@@ -28,7 +29,16 @@ DeviceStore openDevice(DeviceScope scope, Persist? persist) {
   return NativeDeviceStore(scope, directory: persist?.directory);
 }
 
-final class NativeDeviceStore extends DeviceStore implements ReadCacheStore {
+typedef _AuthRecord = ({
+  DeviceState state,
+  String? pendingDelete,
+  String? writeEpoch,
+});
+
+final _writeEpochPattern = RegExp(r'^[0-9a-f]{32}$');
+
+final class NativeDeviceStore extends DeviceStore
+    implements ReadCacheStore, WriteQueueStore {
   NativeDeviceStore(super.scope, {String? directory, PosixFiles? files})
     : _base = directory,
       _files = files ?? PosixFiles();
@@ -81,9 +91,13 @@ final class NativeDeviceStore extends DeviceStore implements ReadCacheStore {
   @override
   String get coordinationKey => '$directory/auth.json';
 
-  DeviceState _load(int dir) {
+  DeviceState _load(int dir) => _loadRecord(dir).state;
+
+  _AuthRecord _loadRecord(int dir) {
     final bytes = _files.read(dir, 'auth.json');
-    if (bytes == null) return DeviceState();
+    if (bytes == null) {
+      return (state: DeviceState(), pendingDelete: null, writeEpoch: null);
+    }
     try {
       final envelope = jsonDecode(utf8.decode(bytes));
       if (envelope is! Map<String, Object?> || envelope['version'] is! int) {
@@ -100,7 +114,20 @@ final class NativeDeviceStore extends DeviceStore implements ReadCacheStore {
       if (state.attempts.length > deviceAttemptLimit) {
         throw const ClientError('data_loss');
       }
-      return state;
+      final pendingDelete = envelope['pendingWriteDeletion'];
+      if (pendingDelete != null && !validDeviceId(pendingDelete)) {
+        throw const ClientError('data_loss');
+      }
+      final writeEpoch = envelope['writeEpoch'];
+      if (writeEpoch != null &&
+          (writeEpoch is! String || !_writeEpochPattern.hasMatch(writeEpoch))) {
+        throw const ClientError('data_loss');
+      }
+      return (
+        state: state,
+        pendingDelete: pendingDelete as String?,
+        writeEpoch: writeEpoch as String?,
+      );
     } on ClientError {
       rethrow;
     } catch (_) {
@@ -116,7 +143,8 @@ final class NativeDeviceStore extends DeviceStore implements ReadCacheStore {
     }
     try {
       return await _files.locked(directory, (dir) async {
-        final current = _load(dir);
+        final record = _loadRecord(dir);
+        final current = record.state;
         final memory = transientState;
         if (memory == null) return lastPersistentState = current;
         var recovered = reconcileRecovery(current, memory);
@@ -124,7 +152,7 @@ final class NativeDeviceStore extends DeviceStore implements ReadCacheStore {
           return lastPersistentState = current;
         }
         recovered = prepareWrite(recovered);
-        _write(dir, current, recovered);
+        _write(dir, record, recovered);
         return recovered;
       }, root: _root);
     } on ClientError catch (error) {
@@ -189,7 +217,8 @@ final class NativeDeviceStore extends DeviceStore implements ReadCacheStore {
     }
     return _files.locked(directory, (dir) async {
       if (!identical(memory, transientState)) return false;
-      final current = _load(dir);
+      final record = _loadRecord(dir);
+      final current = record.state;
       final recovered = reconcileRecovery(current, next);
       if (transientState == null) {
         return false;
@@ -200,8 +229,11 @@ final class NativeDeviceStore extends DeviceStore implements ReadCacheStore {
           recovered.authTransitionId != next.authTransitionId) {
         return false;
       }
-      _write(dir, current, prepareWrite(recovered));
-      if (clearCache) _removeReadCache(dir);
+      final purge = clearCache
+          ? expected.session?.userId ?? record.pendingDelete
+          : null;
+      _write(dir, record, prepareWrite(recovered), purge: purge);
+      if (clearCache) _removeOfflineData(dir, purge);
       return true;
     }, root: _root);
   }
@@ -225,7 +257,8 @@ final class NativeDeviceStore extends DeviceStore implements ReadCacheStore {
       throw const ClientError('failed_precondition');
     }
     return _files.locked(directory, (dir) async {
-      final current = _load(dir);
+      final record = _loadRecord(dir);
+      final current = record.state;
       if (clearCache &&
           current.authGeneration == expected.authGeneration &&
           current.session?.userId == expected.session?.userId &&
@@ -245,15 +278,22 @@ final class NativeDeviceStore extends DeviceStore implements ReadCacheStore {
         throw const ClientError('internal');
       }
       next = prepareWrite(next);
-      _write(dir, current, next);
-      if (clearCache) _removeReadCache(dir);
+      final purge = clearCache
+          ? expected.session?.userId ?? record.pendingDelete
+          : null;
+      _write(dir, record, next, purge: purge);
+      if (clearCache) _removeOfflineData(dir, purge);
       return true;
     }, root: _root);
   }
 
-  void _removeReadCache(int dir) {
+  void _removeOfflineData(int dir, String? userId) {
     try {
-      _files.remove(dir, readCacheFile);
+      try {
+        if (userId != null) _files.remove(dir, writeJournalFile(userId));
+      } finally {
+        _files.remove(dir, readCacheFile);
+      }
     } on ClientError catch (error) {
       throw offlineStorageFailure(error);
     }
@@ -303,17 +343,92 @@ final class NativeDeviceStore extends DeviceStore implements ReadCacheStore {
     }
   }
 
-  void _write(int dir, DeviceState current, DeviceState next) {
+  SessionCredentials _writeSession(_AuthRecord record, DeviceState expected) {
+    final current = record.state;
+    final session = current.session;
+    if (blocked ||
+        transientState != null ||
+        current.authTransitionUnknown ||
+        current.refreshSent ||
+        session == null ||
+        current.authGeneration != expected.authGeneration ||
+        session.userId != expected.session?.userId ||
+        session.sessionId != expected.session?.sessionId ||
+        record.pendingDelete != null ||
+        !DateTime.parse(session.refreshExpiresAt).isAfter(DateTime.now())) {
+      throw const ClientError('unauthenticated');
+    }
+    return session;
+  }
+
+  @override
+  Future<T> updateWriteQueue<T>(
+    DeviceState expected,
+    T Function(SessionCredentials, String, Uint8List?, void Function(Uint8List))
+    update,
+  ) => _lockedWriteQueue((dir) {
+    final record = _loadRecord(dir);
+    final session = _writeSession(record, expected);
+    final name = writeJournalFile(session.userId);
+    final epoch = record.writeEpoch ?? newDeviceRequestId();
+    return update(
+      session,
+      epoch,
+      _files.readBounded(dir, name, writeJournalByteLimit),
+      (bytes) {
+        if (record.writeEpoch == null) {
+          _writeAuth(dir, record.state, epoch, null);
+        }
+        _files.writeAtomic(dir, name, bytes);
+      },
+    );
+  });
+
+  @override
+  Future<void> checkWriteSession(
+    DeviceState expected, [
+    SessionCredentials? credentials,
+  ]) => _lockedWriteQueue((dir) {
+    final actual = _writeSession(_loadRecord(dir), expected);
+    if (credentials != null && actual != credentials) {
+      throw const ClientError('unauthenticated');
+    }
+  });
+
+  Future<T> _lockedWriteQueue<T>(T Function(int) work) async {
+    try {
+      return await _files.locked(
+        directory,
+        (dir) async => work(dir),
+        root: _root,
+      );
+    } on ClientError catch (error) {
+      if (const {
+            'resource_exhausted',
+            'data_loss',
+            'unimplemented',
+          }.contains(error.code) ||
+          (error.code == 'failed_precondition' && error.reason != 'clock')) {
+        throw offlineStorageFailure(error);
+      }
+      rethrow;
+    }
+  }
+
+  void _write(int dir, _AuthRecord record, DeviceState next, {String? purge}) {
+    final current = record.state;
+    var pendingDelete = record.pendingDelete;
+    if (pendingDelete != null &&
+        (next.session != null || (purge != null && purge != pendingDelete))) {
+      _files.remove(dir, writeJournalFile(pendingDelete));
+      pendingDelete = null;
+    }
     if (next.session != null &&
         next.session!.userId != current.session?.userId) {
       _files.remove(dir, readCacheFile);
     }
     try {
-      _files.writeAtomic(
-        dir,
-        'auth.json',
-        Uint8List.fromList(utf8.encode(jsonEncode(bundle(next)))),
-      );
+      _writeAuth(dir, next, record.writeEpoch, purge ?? pendingDelete);
       finishRecovery(current);
       lastPersistentState = next;
     } on ClientError {
@@ -330,5 +445,25 @@ final class NativeDeviceStore extends DeviceStore implements ReadCacheStore {
       }
       rethrow;
     }
+  }
+
+  void _writeAuth(
+    int dir,
+    DeviceState state,
+    String? epoch,
+    String? pendingDelete,
+  ) {
+    final bytes = utf8.encode(
+      jsonEncode({
+        ...bundle(state),
+        'writeEpoch': ?epoch,
+        // Sign-in retries incomplete logout deletion before restoring durable access.
+        'pendingWriteDeletion': ?pendingDelete,
+      }),
+    );
+    if (bytes.length > devicePayloadLimit) {
+      throw const ClientError('resource_exhausted');
+    }
+    _files.writeAtomic(dir, 'auth.json', bytes);
   }
 }

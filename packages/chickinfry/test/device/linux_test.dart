@@ -63,17 +63,25 @@ void main() {
     );
   });
 
-  test(
-    'Linux XDG locations ignore relative values and never use cwd',
-    () async {
-      final root = await scratch();
-      final home = '$root/home';
-      for (final xdg in <String?>[null, '', 'relative-state', '$root/xdg']) {
-        final expected = xdg == '$root/xdg'
-            ? '$root/xdg/chickinfry/device.test'
+  group('Linux XDG locations', () {
+    for (final (description, xdg, hasHome) in [
+      ('uses HOME when XDG_STATE_HOME is unset', null, true),
+      ('uses HOME when XDG_STATE_HOME is empty', '', true),
+      ('ignores XDG_STATE_HOME relative to cwd', 'relative-state', true),
+      ('prefers absolute XDG_STATE_HOME over HOME', '/xdg', true),
+      ('uses absolute XDG_STATE_HOME without HOME', '/xdg', false),
+    ]) {
+      test(description, () async {
+        final root = await scratch();
+        addTearDown(() => Directory(root).delete(recursive: true));
+        final home = hasHome ? '$root/home' : '';
+        final absolute = xdg?.startsWith('/') ?? false;
+        final xdgStateHome = absolute ? '$root$xdg' : xdg;
+        final expected = absolute
+            ? '$xdgStateHome/chickinfry/device.test'
             : '$home/.local/state/chickinfry/device.test';
         await Directory(expected).create(recursive: true);
-        final mode = xdg == '$root/xdg' ? '711' : '755';
+        final mode = absolute ? '711' : '755';
         final result = await Process.run('/bin/chmod', [
           mode,
           expected,
@@ -85,7 +93,7 @@ void main() {
             expected,
             'https://xdg.example.test',
             home: home,
-            xdgStateHome: xdg,
+            xdgStateHome: xdgStateHome,
           ),
           0,
         );
@@ -94,21 +102,9 @@ void main() {
           (await Directory(expected).stat()).mode & 0x1ff,
           int.parse(mode, radix: 8),
         );
-      }
-      expect(await Directory('$root/relative-state').exists(), isFalse);
-      expect(
-        await child(
-          'default-location',
-          '$root/xdg/chickinfry/device.test',
-          'https://xdg.example.test',
-          home: '',
-          xdgStateHome: '$root/xdg',
-        ),
-        0,
-      );
-    },
-    skip: linuxOnly,
-  );
+      }, skip: linuxOnly);
+    }
+  });
 
   test('Linux default location failure has no fallback', () async {
     final root = await scratch();

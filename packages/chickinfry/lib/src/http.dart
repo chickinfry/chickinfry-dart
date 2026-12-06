@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 
 import 'errors.dart';
 import 'device/store.dart';
+import 'device/write_queue.dart';
 import 'http_client_stub.dart'
     if (dart.library.io) 'http_client_io.dart'
     if (dart.library.js_interop) 'http_client_web.dart'
@@ -42,6 +43,22 @@ final _connectionLosses = Expando<bool>();
 
 bool httpConnectionLost(ClientError error) => _connectionLosses[error] == true;
 bool httpKnownOffline() => platform.knownOffline();
+
+typedef OfflineWriteResponse = ({int status, bool marked, Object? body});
+
+Future<OfflineWriteResponse> sendOfflineWrite(
+  HttpTransport transport,
+  WriteRequest write,
+  Uint8List payload,
+  Future<void> Function(SessionCredentials) checkSession,
+) async => await transport._invoke(
+  write.operation,
+  const {},
+  publicOperation: false,
+  queuedBody: payload,
+  writeKey: write.key,
+  checkSession: checkSession,
+) as OfflineWriteResponse;
 
 class _RefreshFlight {
   _RefreshFlight(this.expected);
@@ -133,6 +150,9 @@ final class HttpTransport implements PublicTransport {
     String operation,
     Map<String, Object?> input, {
     required bool publicOperation,
+    Uint8List? queuedBody,
+    String? writeKey,
+    Future<void> Function(SessionCredentials)? checkSession,
   }) async {
     if (conformanceEnabled) {
       currentConformanceCall?.elapsed.start();
@@ -150,7 +170,7 @@ final class HttpTransport implements PublicTransport {
     }
     final Uint8List body;
     try {
-      body = Uint8List.fromList(utf8.encode(jsonEncode(input)));
+      body = queuedBody ?? utf8.encode(jsonEncode(input));
     } catch (_) {
       throw const ClientError('invalid_argument');
     }
@@ -182,8 +202,38 @@ final class HttpTransport implements PublicTransport {
     final token = operation == 'auth.refresh'
         ? null
         : credentials?.accessToken ?? _bearer;
+    Future<Object?> send(
+      SessionCredentials? session,
+      String? accessToken,
+    ) async {
+      if (checkSession != null) {
+        if (session == null) throw const ClientError('unauthenticated');
+        await checkSession(session);
+      }
+      return _send(
+        operation,
+        body,
+        accessToken,
+        offlineWrite: queuedBody != null,
+      );
+    }
+
     try {
-      return await _send(operation, body, token);
+      final response = await send(credentials, token);
+      if (response
+          case (
+            status: 401,
+            marked: true,
+            body: {
+              'key': final String key,
+              'outcome': 'not_started',
+              'error': 'invalid_token',
+            },
+          )
+          when key == writeKey && queuedBody != null) {
+        throw const OperationError('invalid_token', 401);
+      }
+      return response;
     } on OperationError catch (error) {
       if (conformanceEnabled) {
         final call = currentConformanceCall;
@@ -213,7 +263,7 @@ final class HttpTransport implements PublicTransport {
       final refreshed = await _refresh(store, credentials);
       final latest = await _read(store);
       if (latest != refreshed) throw const ClientError('failed_precondition');
-      return _send(operation, body, refreshed.accessToken);
+      return send(refreshed, refreshed.accessToken);
     }
   }
 
@@ -377,7 +427,12 @@ final class HttpTransport implements PublicTransport {
     }
   }
 
-  Future<Object?> _send(String operation, List<int> body, String? token) async {
+  Future<Object?> _send(
+    String operation,
+    List<int> body,
+    String? token, {
+    bool offlineWrite = false,
+  }) async {
     if (conformanceEnabled) observeHttp(operation);
     if (conformanceEnabled && operation == 'auth.refresh') {
       currentConformanceCall?.refreshObservation?.attempt =
@@ -402,7 +457,9 @@ final class HttpTransport implements PublicTransport {
             )
             ..followRedirects = false
             ..maxRedirects = 0
-            ..headers['content-type'] = 'application/json'
+            ..headers['content-type'] = offlineWrite
+                ? offlineWriteMediaType
+                : 'application/json'
             ..bodyBytes = body;
       if (token != null) request.headers['authorization'] = 'Bearer $token';
       if (conformanceEnabled) {
@@ -445,6 +502,18 @@ final class HttpTransport implements PublicTransport {
         }
         throw ClientError('internal', status: status);
       }
+      final markedWrite =
+          offlineWrite &&
+          response.headers['content-type']
+                  ?.split(';')
+                  .first
+                  .trim()
+                  .toLowerCase() ==
+              offlineWriteMediaType;
+      if (offlineWrite && !markedWrite && status >= 500) {
+        await response.stream.listen(null).cancel();
+        return (status: status, marked: false, body: null);
+      }
       // Dart pins da6595cd6bb5d4c0a185d759a025e879ff06e631 (3.13.0) and
       // 04bcd1036cdc799ac6564988f159ee454d42c822 (3.13.5):
       // sdk/lib/internal/bytes_builder.dart:179-219 retains exact owned chunks;
@@ -482,6 +551,9 @@ final class HttpTransport implements PublicTransport {
         currentConformanceCall?.httpObservation?.materializeBody();
       }
       final Object? value = jsonDecode(utf8.decode(bytes.takeBytes()));
+      if (offlineWrite) {
+        return (status: status, marked: markedWrite, body: value);
+      }
       if (status < 200 || status >= 300) {
         final code = value is Map<String, Object?> ? value['error'] : null;
         if (code is! String || !_errorPattern.hasMatch(code)) {

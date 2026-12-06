@@ -11,11 +11,15 @@ const deviceLocalRetryLimit = 3;
 const deviceAttemptLimit = 3;
 const deviceEmailLimit = 320;
 const deviceScreenLimit = 64;
+typedef StorageRenameSyncFailure = ({String destination, ClientError error});
+
 // Parse the native limit so this shared import also compiles for JavaScript.
 final _generationLimit = int.parse('7fffffffffffffff', radix: 16);
 final _uuid = RegExp(
   r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
 );
+bool validDeviceId(Object? value) => value is String && _uuid.hasMatch(value);
+
 final _requestId = RegExp(r'^[0-9a-f]{32}$');
 final _requestRandom = Random.secure();
 
@@ -160,8 +164,8 @@ final class DeviceState {
           ? null
           : SessionCredentials.fromJson(value['session']);
       if ((session != null &&
-              (!_uuid.hasMatch(session.userId) ||
-                  !_uuid.hasMatch(session.sessionId))) ||
+              (!validDeviceId(session.userId) ||
+                  !validDeviceId(session.sessionId))) ||
           (value['refresh_sent'] == true && session == null)) {
         throw const ClientError('data_loss');
       }

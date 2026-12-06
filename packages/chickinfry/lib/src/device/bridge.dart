@@ -12,6 +12,7 @@ import 'open_stub.dart'
 import 'persist.dart';
 import 'read_cache.dart';
 import 'store.dart';
+import 'write_queue.dart';
 
 const _browser = bool.fromEnvironment('dart.library.js_interop');
 
@@ -60,6 +61,113 @@ DeviceTransport createDeviceTransport({
 
 HttpTransport deviceRealtimeTransport(DeviceTransport transport) =>
     transport._transport;
+
+Future<(WriteQueueStore, DeviceState)> _writeScope(
+  DeviceTransport transport,
+) async {
+  final target = transport._store;
+  if (target is! WriteQueueStore) throw const ClientError('unimplemented');
+  if (target.blocked) throw const ClientError('unauthenticated');
+  final DeviceState current;
+  try {
+    current = await target.load();
+  } on ClientError catch (error) {
+    throw offlineStorageFailure(error);
+  }
+  if (current.session == null || target.transientState != null) {
+    throw const ClientError('unauthenticated');
+  }
+  return (target as WriteQueueStore, current);
+}
+
+Future<WriteQueue> writeQueue(DeviceTransport transport) async {
+  final (store, scope) = await _writeScope(transport);
+  return WriteQueue(store, scope);
+}
+
+Future<void> replayWrites(
+  DeviceTransport transport,
+  void Function(WriteRequest, Object?) validate,
+) async {
+  final (store, scope) = await _writeScope(transport);
+  await WriteQueue(store, scope).drain((request, payload) async {
+    final OfflineWriteResponse reply;
+    try {
+      reply = await sendOfflineWrite(transport._transport, request, payload, (
+        session,
+      ) async {
+        await store.checkWriteSession(scope, session);
+        if (!request.validAt(DateTime.now().millisecondsSinceEpoch)) {
+          throw const ClientError('offline_write_expired');
+        }
+      });
+    } on ClientError catch (error) {
+      if (const {
+        'unavailable',
+        'deadline_exceeded',
+        'offline_write_expired',
+      }.contains(error.code)) {
+        return (kind: WriteOutcome.retry, status: null, code: null);
+      }
+      if (error.status != null) {
+        return (
+          kind: WriteOutcome.unknown,
+          status: error.status,
+          code: 'invalid_response',
+        );
+      }
+      rethrow;
+    }
+    final (status: status, marked: marked, body: body) = reply;
+    if (marked && body is Map<String, Object?> && body['key'] == request.key) {
+      if (status == 200 &&
+          body['outcome'] == 'committed' &&
+          body['output'] is Map<String, Object?>) {
+        await store.checkWriteSession(scope);
+        try {
+          validate(request, body['output']);
+          return (kind: WriteOutcome.applied, status: null, code: null);
+        } on ClientError {
+          return (
+            kind: WriteOutcome.unknown,
+            status: status,
+            code: 'invalid_response',
+          );
+        }
+      }
+      final code = body['error'];
+      if (status >= 400 &&
+          status <= 599 &&
+          code is String &&
+          writeErrorCode(code)) {
+        final rejected = const {
+          'not_started',
+          'rolled_back',
+        }.contains(body['outcome']);
+        return (
+          kind: rejected ? WriteOutcome.rejected : WriteOutcome.unknown,
+          status: status,
+          code: code,
+        );
+      }
+    }
+    if (!marked && status >= 500 && status <= 599) {
+      return (kind: WriteOutcome.retry, status: null, code: null);
+    }
+    final code = body is Map<String, Object?> ? body['error'] : null;
+    return (
+      kind: WriteOutcome.unknown,
+      status: status,
+      code:
+          status >= 400 &&
+              status <= 599 &&
+              code is String &&
+              writeErrorCode(code)
+          ? code
+          : 'invalid_response',
+    );
+  });
+}
 
 /// An operation transport with a scoped device session.
 final class DeviceTransport implements PublicTransport, OfflineReadTransport {

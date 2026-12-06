@@ -8,6 +8,7 @@ import 'package:chickinfry/src/device/bridge.dart';
 import 'package:chickinfry/src/device/files.dart';
 import 'package:chickinfry/src/device/native.dart';
 import 'package:chickinfry/src/device/store.dart';
+import 'package:chickinfry/src/device/write_queue.dart';
 
 import 'support.dart';
 
@@ -74,6 +75,12 @@ Future<void> main(List<String> arguments) async {
               (await store.load()).toJson()['auth_transition_unknown'] !=
                   true) {
             exit(85);
+          }
+        case 'queued-write':
+          final entries = await (await writeQueue(transport)).results();
+          if (entries.length != 1 ||
+              entries.single.outcome.kind != WriteOutcome.pending) {
+            exit(90);
           }
         case 'empty':
           if (await store.read() != null) exit(33);
