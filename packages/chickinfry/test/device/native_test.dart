@@ -23,6 +23,9 @@ void main() {
   for (final scenario in [
     'same-email replacement',
     'different-email replacement',
+    'older attempt after a third signup',
+    'legacy attempt after a third signup',
+    'failed confirmation after another signup',
     'same-session signin',
     'other-email same-session signin',
   ]) {
@@ -35,6 +38,11 @@ void main() {
       final sameSession = scenario.endsWith('same-session signin');
       final first = randomId();
       final second = randomId();
+      final third = randomId();
+      final legacy = scenario == 'legacy attempt after a third signup';
+      final olderAttempt =
+          legacy || scenario == 'older attempt after a third signup';
+      final rejected = scenario == 'failed confirmation after another signup';
       final arrived = Completer<void>();
       final release = Completer<void>();
       addTearDown(() {
@@ -55,14 +63,22 @@ void main() {
             arrived.complete();
             await release.future;
           }
-          output = {'accepted': true, 'attempt': signups == 1 ? first : second};
+          output = {
+            'accepted': true,
+            'attempt': [first, second, third][signups - 1],
+          };
         } else {
           if (request.uri.path == '/auth.verify_email') {
             verification = input;
             arrived.complete();
             await release.future;
           }
-          output = {...issued.toJson(), 'email_verified': true};
+          if (rejected && request.uri.path == '/auth.verify_email') {
+            request.response.statusCode = 401;
+            output = {'error': 'invalid_code'};
+          } else {
+            output = {...issued.toJson(), 'email_verified': true};
+          }
         }
         request.response.headers.contentType = ContentType.json;
         request.response.write(jsonEncode(output));
@@ -85,8 +101,39 @@ void main() {
         release.complete();
         await pending;
       } else {
+        if (rejected) {
+          await client.invoke('auth.signin', {'email': 'person@example.test'});
+        }
         await client.invoke('auth.signup', {'email': 'person@example.test'});
-        final pending = client.invoke('auth.verify_email', {'code': '123456'});
+        if (legacy) {
+          final stored = device(root, origin);
+          final file = File('${stored.directory}/auth.json');
+          final fixture =
+              jsonDecode(await file.readAsString()) as Map<String, Object?>;
+          final auth = fixture['auth']! as Map<String, Object?>;
+          final attempts = auth['attempts']! as Map<String, Object?>;
+          (attempts['signup']! as Map<String, Object?>).remove('screen');
+          await file.writeAsString(jsonEncode(fixture));
+        }
+        if (olderAttempt) {
+          await client.invoke('auth.signup', {'email': 'person@example.test'});
+        }
+        final pending = client.invoke('auth.verify_email', {
+          'code': '123456',
+          if (olderAttempt) 'attempt': first,
+        });
+        final checked = rejected
+            ? expectLater(
+                pending,
+                throwsA(
+                  isA<OperationError>().having(
+                    (error) => error.code,
+                    'code',
+                    'invalid_code',
+                  ),
+                ),
+              )
+            : pending;
         await arrived.future;
         expect(verification?['attempt'], first);
         await client.invoke('auth.signup', {
@@ -95,12 +142,17 @@ void main() {
               : 'other@example.test',
         });
         release.complete();
-        await pending;
+        await checked;
       }
-      final stored = await device(root, origin).load();
-      if (scenario == 'different-email replacement') {
+      final reopened = device(root, origin);
+      final stored = await reopened.load();
+      if (rejected) {
+        expect(await reopened.read(requireKnown: true), issued);
+      } else if (scenario == 'different-email replacement' || olderAttempt) {
         expect(stored.session, isNull);
-        expect(stored.attempts['signup']?.id, second);
+        expect(stored.attempts.values.map((attempt) => attempt.id), [
+          olderAttempt ? third : second,
+        ]);
       } else {
         expect(stored.session, issued);
         expect(await device(root, origin).read(), issued);
@@ -3085,7 +3137,7 @@ void main() {
       },
     );
 
-    test('same screen recovery keeps the later surviving request', () async {
+    test('same screen recovery preserves both pending requests', () async {
       for (final peerOrder in ['earlier', 'same', 'later']) {
         final root = await scratch();
         const origin = 'https://rejoin.example.test';
@@ -3117,9 +3169,8 @@ void main() {
         );
         final recovered = await actor.load();
         expect(
-          recovered.attempts['same']?.id ==
-              (peerOrder == 'earlier' ? mine.id : theirs.id),
-          isTrue,
+          recovered.attempts.values.map((attempt) => attempt.id),
+          unorderedEquals([mine.id, theirs.id]),
         );
       }
     });
@@ -3360,6 +3411,61 @@ void main() {
     },
     skip: unsupportedPosix,
   );
+  test(
+    'automatic recovery requires one valid attempt across screens',
+    () async {
+      final root = await scratch();
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final origin = 'http://127.0.0.1:${server.port}';
+      final requests = <(String, Map<String, Object?>)>[];
+      server.listen((request) async {
+        final input = jsonDecode(
+          await utf8.decoder.bind(request).join(),
+        ) as Map<String, Object?>;
+        requests.add((request.uri.path, input));
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(
+          jsonEncode(
+            request.uri.path == '/auth.signup'
+                ? {'accepted': true, 'attempt': randomId()}
+                : {'accepted': true},
+          ),
+        );
+        await request.response.close();
+      });
+      final first = DeviceTransport(device(root, origin, screen: 'first'));
+      addTearDown(first.close);
+      final single = await first.invoke('auth.signup', {
+        'email': 'first@example.test',
+      }) as Map<String, Object?>;
+      final reopened = DeviceTransport(device(root, origin, screen: 'second'));
+      addTearDown(reopened.close);
+      await reopened.invoke('auth.send_verification_email', {});
+      expect(requests.last.$1, '/auth.send_verification_email');
+      expect(requests.last.$2, {'attempt': single['attempt']});
+
+      await first.invoke('auth.signup', {'email': 'second@example.test'});
+      final afterSecond = DeviceTransport(
+        device(root, origin, screen: 'first'),
+      );
+      addTearDown(afterSecond.close);
+      expect((await device(root, origin).load()).attempts.length, 2);
+      await expectLater(
+        afterSecond.invoke('auth.send_verification_email', {}),
+        throwsA(
+          isA<ClientError>().having(
+            (error) => error.code,
+            'code',
+            'invalid_argument',
+          ),
+        ),
+      );
+      expect(requests.length, 3);
+    },
+    skip: unsupportedPosix,
+  );
+
   test('fourth successful signup stays usable in memory without eviction or resend', () async {
     final root = await scratch();
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -3408,8 +3514,19 @@ void main() {
           ),
       isTrue,
     );
+    await expectLater(
+      client.invoke('auth.verify_email', {'code': '123456'}),
+      throwsA(
+        isA<ClientError>().having(
+          (error) => error.code,
+          'code',
+          'invalid_argument',
+        ),
+      ),
+    );
     await client.invoke('auth.verify_email', {
-      'code': DateTime.now().millisecond.toString().padLeft(6, '0'),
+      'attempt': issued.last,
+      'code': '123456',
     });
     expect(
       resumed && signupCalls == 4 && await store.read() == confirmed,
@@ -3502,77 +3619,106 @@ void main() {
     expect(collision, isFalse);
   }, skip: unsupportedPosix);
 
-  test(
-    'future signup attempts are preserved while automatic selection waits',
-    () async {
-      final root = await scratch();
-      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      addTearDown(() => server.close(force: true));
-      final origin = 'http://127.0.0.1:${server.port}';
-      final store = device(root, origin, screen: 'first');
-      final attempt = DeviceAttempt(
-        randomId(),
-        'first@example.test',
-        DateTime.now().millisecondsSinceEpoch,
-      );
-      final before = await store.load();
-      await store.commit(
-        before,
-        DeviceState(generation: 1, attempts: {'first': attempt}),
-      );
-      final file = File('${store.directory}/auth.json');
-      final fixture =
-          jsonDecode(await file.readAsString()) as Map<String, Object?>;
-      final auth = fixture['auth']! as Map<String, Object?>;
-      final attempts = auth['attempts']! as Map<String, Object?>;
-      final entry = attempts['first']! as Map<String, Object?>;
-      final future = DateTime.now()
-          .add(const Duration(hours: 1))
-          .millisecondsSinceEpoch;
-      entry['started_at'] = future;
-      await file.writeAsString(jsonEncode(fixture));
-      var autoSelected = false;
-      server.listen((request) async {
-        final input = jsonDecode(
-          await utf8.decoder.bind(request).join(),
-        ) as Map<String, Object?>;
-        request.response.headers.contentType = ContentType.json;
-        if (request.uri.path == '/auth.send_verification_email') {
-          autoSelected = input['attempt'] != null;
-          request.response.write('{"accepted":true}');
-        } else {
-          request.response.write(
-            jsonEncode({'accepted': true, 'attempt': randomId()}),
-          );
-        }
-        await request.response.close();
-      });
-      final firstClient = DeviceTransport(store);
-      final secondClient = DeviceTransport(
-        device(root, origin, screen: 'second'),
-      );
-      addTearDown(firstClient.close);
-      addTearDown(secondClient.close);
-      await expectLater(
-        firstClient.invoke('auth.send_verification_email', {}),
-        throwsA(
-          isA<ClientError>().having((e) => e.code, 'code', 'invalid_argument'),
-        ),
-      );
-      await secondClient.invoke('auth.signup', {
-        'email': 'second@example.test',
-      });
-      final restored = await device(root, origin).load();
-      expect(
-        !autoSelected &&
-            restored.attempts['first']?.id == attempt.id &&
-            restored.attempts['first']?.startedAt == future &&
-            restored.attempts.length == 2,
-        isTrue,
-      );
-    },
-    skip: unsupportedPosix,
-  );
+  for (final storage in ['normal', 'conflict', 'write failure']) {
+    test(
+      'local rejection cleans expired attempts where possible: $storage',
+      () async {
+        final root = await scratch();
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        final origin = 'http://127.0.0.1:${server.port}';
+        final store = device(root, origin, screen: 'first');
+        final attempt = DeviceAttempt(
+          randomId(),
+          'first@example.test',
+          DateTime.now().millisecondsSinceEpoch,
+        );
+        final before = await store.load();
+        await store.commit(
+          before,
+          DeviceState(generation: 1, attempts: {'first': attempt}),
+        );
+        final file = File('${store.directory}/auth.json');
+        final fixture =
+            jsonDecode(await file.readAsString()) as Map<String, Object?>;
+        final auth = fixture['auth']! as Map<String, Object?>;
+        final attempts = auth['attempts']! as Map<String, Object?>;
+        final entry = attempts['first']! as Map<String, Object?>;
+        final future = DateTime.now()
+            .add(const Duration(hours: 1))
+            .millisecondsSinceEpoch;
+        entry['started_at'] = future;
+        attempts['expired'] = DeviceAttempt(
+          randomId(),
+          'expired@example.test',
+          DateTime.now()
+              .subtract(const Duration(hours: 25))
+              .millisecondsSinceEpoch,
+        ).toJson();
+        await file.writeAsString(jsonEncode(fixture));
+        var autoSelected = false;
+        server.listen((request) async {
+          final input = jsonDecode(
+            await utf8.decoder.bind(request).join(),
+          ) as Map<String, Object?>;
+          request.response.headers.contentType = ContentType.json;
+          if (request.uri.path == '/auth.send_verification_email') {
+            autoSelected = input['attempt'] != null;
+            request.response.write('{"accepted":true}');
+          } else {
+            request.response.write(
+              jsonEncode({'accepted': true, 'attempt': randomId()}),
+            );
+          }
+          await request.response.close();
+        });
+        final reader = switch (storage) {
+          'conflict' => ChurningStore(store),
+          'write failure' => NativeDeviceStore(
+            store.scope,
+            directory: root,
+            files: FailWrite(1),
+          ),
+          _ => store,
+        };
+        final firstClient = DeviceTransport(reader);
+        final secondClient = DeviceTransport(
+          device(root, origin, screen: 'second'),
+        );
+        addTearDown(firstClient.close);
+        addTearDown(secondClient.close);
+        await expectLater(
+          firstClient.invoke('auth.send_verification_email', {}),
+          throwsA(
+            isA<ClientError>().having(
+              (e) => e.code,
+              'code',
+              'invalid_argument',
+            ),
+          ),
+        );
+        final afterRejection = await device(root, origin).load();
+        expect(
+          afterRejection.attempts.keys,
+          storage == 'write failure' ? ['first', 'expired'] : ['first'],
+        );
+        if (reader is ChurningStore) expect(reader.writes, 1);
+        expect(autoSelected, isFalse);
+        await secondClient.invoke('auth.signup', {
+          'email': 'second@example.test',
+        });
+        final restored = await device(root, origin).load();
+        expect(
+          !autoSelected &&
+              restored.attempts['first']?.id == attempt.id &&
+              restored.attempts['first']?.startedAt == future &&
+              restored.attempts.length == 2,
+          isTrue,
+        );
+      },
+      skip: unsupportedPosix,
+    );
+  }
 
   test('FIFO records are rejected without waiting for a writer', () async {
     final root = await scratch();
@@ -4073,10 +4219,12 @@ void main() {
     await first.invoke('auth.signup', {'email': 'a@example.test'});
     await second.invoke('auth.signup', {'email': 'b@example.test'});
     final pendingB = second.invoke('auth.verify_email', {
+      'attempt': b,
       'code': DateTime.now().millisecond.toString().padLeft(6, '0'),
     });
     await started.future;
     await first.invoke('auth.verify_email', {
+      'attempt': a,
       'code': DateTime.now().millisecond.toString().padLeft(6, '0'),
     });
     release.complete();

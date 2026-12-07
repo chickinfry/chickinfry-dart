@@ -28,6 +28,18 @@ String newDeviceRequestId() => List.generate(
   (_) => _requestRandom.nextInt(256).toRadixString(16).padLeft(2, '0'),
 ).join();
 
+void addDeviceAttempt(
+  Map<String, DeviceAttempt> attempts,
+  String slot,
+  DeviceAttempt attempt,
+) {
+  if (attempts.values.any((saved) => saved.id == attempt.id)) return;
+  while (attempts.containsKey(slot)) {
+    slot = newDeviceRequestId();
+  }
+  attempts[slot] = attempt;
+}
+
 bool _validScreen(String value) =>
     value.isNotEmpty &&
     value.length <= deviceScreenLimit &&
@@ -59,33 +71,38 @@ final class DeviceScope {
 }
 
 final class DeviceAttempt {
-  DeviceAttempt(this.id, this.email, this.startedAt);
+  DeviceAttempt(this.id, this.email, this.startedAt, {this.screen});
   final String id;
   final String email;
   final int startedAt;
+  final String? screen;
 
   Map<String, Object?> toJson() => {
     'id': id,
     'email': email,
     'started_at': startedAt,
+    if (screen != null) 'screen': screen,
   };
 
   factory DeviceAttempt.fromJson(Object? value) {
     if (value is! Map<String, Object?> ||
         value['id'] is! String ||
         value['email'] is! String ||
-        value['started_at'] is! int) {
+        value['started_at'] is! int ||
+        (value['screen'] != null && value['screen'] is! String)) {
       throw const ClientError('data_loss');
     }
     final result = DeviceAttempt(
       value['id']! as String,
       value['email']! as String,
       value['started_at']! as int,
+      screen: value['screen'] as String?,
     );
     if (!_uuid.hasMatch(result.id) ||
         result.email.isEmpty ||
         result.email.length > deviceEmailLimit ||
-        result.startedAt < 0) {
+        result.startedAt < 0 ||
+        (result.screen != null && !_validScreen(result.screen!))) {
       throw const ClientError('data_loss');
     }
     return result;
@@ -473,10 +490,7 @@ abstract class DeviceStore implements SessionStore {
           !peerIds.contains(entry.value.id)) {
         continue;
       }
-      final selected = attempts[entry.key];
-      if (selected == null || entry.value.startedAt > selected.startedAt) {
-        attempts[entry.key] = entry.value;
-      }
+      addDeviceAttempt(attempts, entry.key, entry.value);
     }
     final completedEmails = {
       if (expectedSession)

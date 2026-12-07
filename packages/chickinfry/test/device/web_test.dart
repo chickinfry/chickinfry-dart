@@ -202,41 +202,231 @@ void main() {
     },
   );
 
-  test('owner contexts stay separate and each screen restores only its own attempt', () async {
-    final a = device(screen: 'a');
-    final b = device(screen: 'b');
-    await a.invoke('auth.signup', {'pending': true, 'email': 'a@example.test'});
-    await b.invoke('auth.signup', {'pending': true, 'email': 'b@example.test'});
-    expect(
-      (await a.invoke('auth.send_verification_email', {
-        'expectedEmail': 'a@example.test',
-      }) as Map)['matches'],
-      isTrue,
+  for (final action in ['logout', 'resend', 'logout with concurrent resend']) {
+    test(
+      'first $action after overflow recovery sees all pending attempts',
+      () async {
+        final client = device();
+        final before = await client.store.load();
+        final now = DateTime.now().millisecondsSinceEpoch;
+        await client.store.commit(
+          before,
+          DeviceState(
+            generation: before.generation + 1,
+            attempts: {
+              for (var i = 0; i < 3; i++)
+                'disk-$i': DeviceAttempt(
+                  web.window.crypto.randomUUID(),
+                  'disk-$i@example.test',
+                  i == 0 ? now : now + const Duration(hours: 1).inMilliseconds,
+                ),
+            },
+          ),
+        );
+        blockStorage();
+        await client.invoke('auth.signup', {
+          'pending': true,
+          'email': 'memory@example.test',
+        });
+        await client.invoke('auth.signin', {'email': 'new@example.test'});
+        js('globalThis.restoreStorage();');
+        if (action == 'logout') {
+          await client.invoke('auth.logout', {});
+          expect((await device().store.load()).attempts, isEmpty);
+        } else if (action == 'logout with concurrent resend') {
+          final pending = client.invoke('auth.logout', {
+            'hold': 'overflow-logout',
+          });
+          await arrived('overflow-logout');
+          try {
+            await expectLater(
+              client.invoke('auth.send_verification_email', {}),
+              throwsA(local('invalid_argument')),
+            );
+          } finally {
+            await control({'release': 'overflow-logout'});
+          }
+          await pending;
+          final reopened = await device().store.load();
+          expect(reopened.attempts, isEmpty);
+          expect(reopened.authGeneration, greaterThan(before.authGeneration));
+        } else {
+          await expectLater(
+            client.invoke('auth.send_verification_email', {}),
+            throwsA(local('invalid_argument')),
+          );
+          final calls = (await control())['calls'] as Map;
+          expect(calls.containsKey('auth.send_verification_email'), isFalse);
+        }
+      },
     );
-    expect(
-      (await b.invoke('auth.send_verification_email', {
-        'expectedEmail': 'b@example.test',
-      }) as Map)['matches'],
-      isTrue,
-    );
-    final state = await a.store.load();
-    expect(state.attempts.keys.toSet(), {'a', 'b'});
-    final otherScreen = device(screen: 'c');
-    await expectLater(
-      otherScreen.invoke('auth.send_verification_email', {}),
-      throwsA(remote('invalid_code')),
-    );
-    for (final other in [
-      device(app: 'other'),
-      device(project: 'other'),
-      device(environment: 'other'),
-      device(origin: 'https://other.example.test'),
-    ]) {
-      expect((await other.store.load()).attempts.isEmpty, isTrue);
-      expect(other.store.coordinationKey != a.store.coordinationKey, isTrue);
-    }
-    expect((await control())['attemptScreens'], 2);
-  });
+  }
+
+  test(
+    'expired durable attempts make room for a pending memory attempt',
+    () async {
+      final client = device();
+      final before = await client.store.load();
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await client.store.commit(
+        before,
+        DeviceState(
+          generation: before.generation + 1,
+          attempts: {
+            for (var i = 0; i < 3; i++)
+              'disk-$i': DeviceAttempt(
+                web.window.crypto.randomUUID(),
+                'disk-$i@example.test',
+                now - const Duration(hours: 23).inMilliseconds,
+              ),
+          },
+        ),
+      );
+      blockStorage();
+      await client.invoke('auth.signup', {
+        'pending': true,
+        'email': 'memory@example.test',
+      });
+      await client.invoke('auth.signin', {'email': 'new@example.test'});
+      js('globalThis.restoreStorage();');
+      expect((await client.store.load()).attempts.length, 4);
+
+      js("""
+      const OriginalDate = globalThis.Date;
+      const offset = 2 * 60 * 60 * 1000;
+      globalThis.Date = class extends OriginalDate {
+        constructor(...args) {
+          super(...(args.length ? args : [OriginalDate.now() + offset]));
+        }
+        static now() { return OriginalDate.now() + offset; }
+      };
+      globalThis.restoreAttemptClock = () => { globalThis.Date = OriginalDate; };
+    """);
+      addTearDown(() => js('globalThis.restoreAttemptClock();'));
+      expect((await client.store.load()).attempts.length, 1);
+      final reopened = device();
+      expect((await reopened.store.load()).attempts.length, 1);
+      await reopened.invoke('auth.send_verification_email', {});
+      expect(
+        ((await control())['calls'] as Map)['auth.send_verification_email'],
+        1,
+      );
+    },
+  );
+
+  test(
+    'expiry recovery during a held logout still clears persisted attempts',
+    () async {
+      final client = device();
+      final before = await client.store.load();
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await client.store.commit(
+        before,
+        DeviceState(
+          generation: before.generation + 1,
+          attempts: {
+            for (var i = 0; i < 3; i++)
+              'disk-$i': DeviceAttempt(
+                web.window.crypto.randomUUID(),
+                'disk-$i@example.test',
+                now - const Duration(hours: 23).inMilliseconds,
+              ),
+          },
+        ),
+      );
+      blockStorage();
+      await client.invoke('auth.signup', {
+        'pending': true,
+        'email': 'memory@example.test',
+      });
+      await client.invoke('auth.signin', {'email': 'new@example.test'});
+      js('globalThis.restoreStorage();');
+      expect((await client.store.load()).attempts.length, 4);
+
+      final logout = client.invoke('auth.logout', {'hold': 'expiry-logout'});
+      await arrived('expiry-logout');
+
+      js("""
+      const OriginalDate = globalThis.Date;
+      const offset = 2 * 60 * 60 * 1000;
+      globalThis.Date = class extends OriginalDate {
+        constructor(...args) {
+          super(...(args.length ? args : [OriginalDate.now() + offset]));
+        }
+        static now() { return OriginalDate.now() + offset; }
+      };
+      globalThis.restoreAttemptClock = () => { globalThis.Date = OriginalDate; };
+    """);
+      addTearDown(() => js('globalThis.restoreAttemptClock();'));
+      try {
+        expect((await client.store.load()).attempts.length, 1);
+      } finally {
+        await control({'release': 'expiry-logout'});
+      }
+      Object? outcome;
+      try {
+        await logout;
+        outcome = 'ok';
+      } on ClientError catch (error) {
+        outcome = error.code;
+      }
+      final reopened = device();
+      expect(
+        {
+          'outcome': outcome,
+          'attempts': (await reopened.store.load()).attempts.length,
+        },
+        {'outcome': 'ok', 'attempts': 0},
+      );
+    },
+  );
+
+  test(
+    'owner contexts stay separate and ambiguity rejects omitted targets',
+    () async {
+      final a = device(screen: 'a');
+      final b = device(screen: 'b');
+      final first = await a.invoke('auth.signup', {
+        'pending': true,
+        'email': 'a@example.test',
+      }) as Map;
+      expect(
+        (await b.invoke('auth.send_verification_email', {
+          'expectedEmail': 'a@example.test',
+        }) as Map)['matches'],
+        isTrue,
+      );
+      await b.invoke('auth.signup', {
+        'pending': true,
+        'email': 'b@example.test',
+      });
+      await expectLater(
+        a.invoke('auth.send_verification_email', {}),
+        throwsA(local('invalid_argument')),
+      );
+      expect(
+        (await a.invoke('auth.send_verification_email', {
+          'attempt': first['attempt'],
+          'expectedEmail': 'a@example.test',
+        }) as Map)['matches'],
+        isTrue,
+      );
+      final state = await a.store.load();
+      expect(state.attempts.keys.toSet(), {'a', 'b'});
+      for (final other in [
+        device(app: 'other'),
+        device(project: 'other'),
+        device(environment: 'other'),
+        device(origin: 'https://other.example.test'),
+      ]) {
+        expect((await other.store.load()).attempts.isEmpty, isTrue);
+        expect(other.store.coordinationKey != a.store.coordinationKey, isTrue);
+      }
+      final observed = await control();
+      expect(observed['attemptScreens'], 2);
+      expect((observed['calls'] as Map)['auth.send_verification_email'], 2);
+    },
+  );
 
   test('storage getter denial exposes unavailable but server success stays in memory', () async {
     final client = device();
@@ -1170,13 +1360,20 @@ void main() {
         }
         expect(started.authGeneration, 0);
         expect(restored.authGeneration, 1);
-        final sent = await device().invoke('auth.send_verification_email', {
+        final reopened = device();
+        await expectLater(
+          reopened.invoke('auth.send_verification_email', {}),
+          throwsA(local('invalid_argument')),
+        );
+        final sent = await reopened.invoke('auth.send_verification_email', {
+          'attempt': own['attempt'],
           'expectedEmail': 'signup@example.test',
         }) as Map;
         expect(sent['matches'], isTrue);
         final calls = (await control())['calls'] as Map;
         expect(calls['auth.signup'], 2);
         expect(calls['auth.signin'], 1);
+        expect(calls['auth.send_verification_email'], 1);
       },
     );
 
@@ -1398,6 +1595,7 @@ void main() {
               js('restoreStorage();');
               var fenced = false;
               Object? peerAttempt;
+              DeviceTransport? peerWriter;
               try {
                 if (recoveredRead) await client.store.load();
                 final actor =
@@ -1406,6 +1604,7 @@ void main() {
                         ? device(app: app, screen: 'switch')
                         : client);
                 if (boundary == 'attempt elsewhere') {
+                  peerWriter = actor;
                   peerAttempt = (await actor.invoke('auth.signup', {
                     'pending': true,
                     'email': 'peer@example.test',
@@ -1419,11 +1618,17 @@ void main() {
                 expect(error.code, 'failed_precondition');
                 fenced = true;
               }
+              final reason =
+                  '$observed/$baseAuth/$memoryAccount/$memoryWrites/$recoveredRead/$boundary';
               final durable = await device(app: app).store.load();
               if (boundary != 'none' &&
                   boundary != 'attempt elsewhere' &&
                   !fenced) {
-                expect(durable.authGeneration, greaterThan(baseAuth));
+                expect(
+                  durable.authGeneration,
+                  greaterThan(baseAuth),
+                  reason: reason,
+                );
               }
               await control({'release': app});
               final result = await pending;
@@ -1435,8 +1640,6 @@ void main() {
                 fenced = true;
               }
               final persisted = await device(app: app).store.load();
-              final reason =
-                  '$observed/$baseAuth/$memoryAccount/$memoryWrites/$recoveredRead/$boundary';
               final shouldFence =
                   memoryAccount &&
                   (!observed ||
@@ -1474,9 +1677,17 @@ void main() {
                   expect(persisted.attempts, isEmpty, reason: reason);
                 }
               }
-              if (peerAttempt != null) {
+              if (peerAttempt != null &&
+                  !persisted.attempts.values.any((a) => a.id == peerAttempt)) {
                 expect(
-                  persisted.attempts['switch']?.id == peerAttempt,
+                  persisted.attempts.length,
+                  deviceAttemptLimit,
+                  reason: reason,
+                );
+                expect(
+                  (await peerWriter!.store.load()).attempts.values.any(
+                    (attempt) => attempt.id == peerAttempt,
+                  ),
                   isTrue,
                   reason: reason,
                 );

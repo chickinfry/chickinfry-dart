@@ -289,6 +289,34 @@ final class DeviceTransport implements PublicTransport, OfflineReadTransport {
     );
   }
 
+  Future<void> _removeExpiredAfterRejection(DeviceState before, int now) async {
+    var current = before;
+    try {
+      for (var conflicts = 0; conflicts <= deviceLocalRetryLimit; conflicts++) {
+        if (!current.attempts.values.any((attempt) => attempt.expiredAt(now))) {
+          return;
+        }
+        final saved = await _store.commit(
+          current,
+          DeviceState(
+            generation: current.generation + 1,
+            authGeneration: current.authGeneration,
+            session: current.session,
+            refreshSent: current.refreshSent,
+            refreshId: current.refreshId,
+            authTransitionUnknown: current.authTransitionUnknown,
+            authTransitionId: current.authTransitionId,
+            attempts: current.attempts,
+          ),
+        );
+        if (saved) return;
+        current = await _store.load();
+      }
+    } on ClientError {
+      // The omitted target was already rejected without a request.
+    }
+  }
+
   Future<Object?> _invoke(
     String operation,
     Map<String, Object?> input, {
@@ -339,7 +367,9 @@ final class DeviceTransport implements PublicTransport, OfflineReadTransport {
     final attempts = Map<String, DeviceAttempt>.from(before.attempts)
       ..removeWhere((_, value) => value.expiredAt(started));
     final screen = store.scope.screen;
-    final saved = attempts[screen];
+    final saved = attempts.values
+        .where((attempt) => attempt.validAt(started))
+        .singleOrNull;
     var request = input;
     if (const {
       'auth.verify_email',
@@ -347,11 +377,16 @@ final class DeviceTransport implements PublicTransport, OfflineReadTransport {
     }.contains(operation)) {
       if (!input.containsKey('email') &&
           !input.containsKey('attempt') &&
-          saved != null &&
-          saved.validAt(started)) {
+          saved != null) {
         request = {...input, 'attempt': saved.id};
       }
-      if (request.containsKey('email') == request.containsKey('attempt') ||
+      if (!request.containsKey('email') && !request.containsKey('attempt')) {
+        if (baseKnown && attempts.length < before.attempts.length) {
+          await _removeExpiredAfterRejection(before, started);
+        }
+        throw const ClientError('invalid_argument');
+      }
+      if ((request.containsKey('email') && request.containsKey('attempt')) ||
           (request['email'] ?? request['attempt']) is! String) {
         throw const ClientError('invalid_argument');
       }
@@ -386,9 +421,14 @@ final class DeviceTransport implements PublicTransport, OfflineReadTransport {
       return result;
     }
     DeviceAttempt? consumed;
+    String? consumedSlot;
     if (operation == 'auth.verify_email' && request['attempt'] is String) {
-      for (final attempt in before.attempts.values) {
-        if (attempt.id == request['attempt']) consumed = attempt;
+      for (final entry in before.attempts.entries) {
+        if (entry.value.id == request['attempt']) {
+          consumed = entry.value;
+          consumedSlot = entry.key;
+          break;
+        }
       }
     }
     final email = request['email'] is String
@@ -508,6 +548,7 @@ final class DeviceTransport implements PublicTransport, OfflineReadTransport {
             'id': result['attempt'],
             'email': email,
             'started_at': started,
+            'screen': screen,
           });
         } on ClientError {
           throw const ClientError('internal');
@@ -522,7 +563,10 @@ final class DeviceTransport implements PublicTransport, OfflineReadTransport {
       }
       final issuedSession = issued != null || browserIssued != null;
       if (!issuedSession) uncertain = false;
-      var current = before;
+      var current =
+          rejection != null && owned?.markId != before.authTransitionId
+          ? await store.load()
+          : before;
       for (
         var conflicts = 0;
         conflicts <= deviceLocalRetryLimit + 1;
@@ -537,11 +581,18 @@ final class DeviceTransport implements PublicTransport, OfflineReadTransport {
         final stillPresent =
             referenced == null ||
             current.attempts.values.any((value) => value.id == referenced.id);
+        final originalScreen = referenced?.screen ?? consumedSlot;
+        final replacement = current.attempts[originalScreen];
         final sameEmailReplacement =
-            referenced != null && current.attempts[screen]?.email == email;
+            referenced != null && replacement?.email == email;
+        final differentEmailReplacement =
+            replacement != null &&
+            replacement.id != before.attempts[originalScreen]?.id &&
+            replacement.email != email;
         final late =
             store.authInvalidations != invalidations ||
             current.authGeneration != before.authGeneration ||
+            differentEmailReplacement ||
             (!stillPresent && !sameEmailReplacement);
         final peerMark =
             transition != null &&
@@ -552,18 +603,27 @@ final class DeviceTransport implements PublicTransport, OfflineReadTransport {
             : owned!.unresolved || owned.live.length > 1;
         DeviceState? next;
         if (late) {
-          if (!issuedSession || referenced == null || !stillPresent) {
+          if (issuedSession && referenced != null) {
+            final knownAttempts = before.attempts.values
+                .where((attempt) => attempt.email == referenced.email)
+                .map((attempt) => attempt.id)
+                .toSet();
+            attempts.removeWhere(
+              (_, value) => knownAttempts.contains(value.id),
+            );
+          }
+          if (attempts.length == current.attempts.length &&
+              current.authTransitionUnknown == keepMark) {
             break;
           }
-          attempts.removeWhere((_, value) => value.id == referenced.id);
           next = DeviceState(
             generation: current.generation + 1,
             authGeneration: current.authGeneration,
             session: current.session,
             refreshSent: current.refreshSent,
             refreshId: current.refreshId,
-            authTransitionUnknown: current.authTransitionUnknown,
-            authTransitionId: current.authTransitionId,
+            authTransitionUnknown: keepMark,
+            authTransitionId: keepMark ? current.authTransitionId : null,
             attempts: attempts,
           );
         } else if (issuedSession) {
@@ -587,7 +647,21 @@ final class DeviceTransport implements PublicTransport, OfflineReadTransport {
           );
         } else if (pending != null &&
             (owned?.emailGenerations[email] ?? 0) == emailGeneration) {
-          attempts[screen] = pending;
+          final previous = attempts[screen];
+          if (previous != null && previous.id != pending.id) {
+            attempts.remove(screen);
+            addDeviceAttempt(
+              attempts,
+              previous.id,
+              DeviceAttempt(
+                previous.id,
+                previous.email,
+                previous.startedAt,
+                screen: previous.screen ?? screen,
+              ),
+            );
+          }
+          addDeviceAttempt(attempts, screen, pending);
           next = DeviceState(
             generation: current.generation + 1,
             authGeneration: current.authGeneration,

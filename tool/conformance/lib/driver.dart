@@ -2,10 +2,12 @@
 // ignore_for_file: implementation_imports
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:chickinfry/chickinfry.dart';
 import 'package:chickinfry/src/device/bridge.dart';
+import 'package:chickinfry/src/device/native.dart';
 import 'package:chickinfry/src/device/store.dart';
 import 'package:chickinfry/src/origin.dart';
 import 'package:chickinfry/src/testing/conformance.dart';
@@ -26,11 +28,18 @@ final class Store {
 }
 
 final class Client {
-  Client(this.withBearer, this.bridge, this.fixture, this.hasSession);
+  Client(
+    this.withBearer,
+    this.bridge,
+    this.fixture,
+    this.hasSession, {
+    this.signupStore,
+  });
   final HttpTransport Function(String) withBearer;
   final Bridge bridge;
   final String fixture;
   final bool hasSession;
+  final NativeDeviceStore? signupStore;
 }
 
 final class SdkFailure implements Exception {
@@ -138,8 +147,17 @@ final class Driver {
         fields(
           args,
           {...common, 'clientRef', 'fixture', 'origin', 'requestTimeoutMs'},
-          {'storeRef', 'bearerRef', if (_protocol == 2) 'transport'},
+          {
+            'storeRef',
+            'bearerRef',
+            'deviceDir',
+            if (_protocol == 2) 'transport',
+          },
         );
+        break;
+      case 'signup.store.read':
+      case 'signup.store.expire':
+        fields(args, {...common, 'clientRef'});
         break;
       case 'client.copy':
         fields(args, {...common, 'sourceClientRef', 'clientRef', 'bearerRef'});
@@ -299,6 +317,25 @@ final class Driver {
               : credentials.reference(value.refreshToken),
           if (args['includeTrace'] == true) 'clearAttempts': trace,
         };
+      case 'signup.store.read':
+      case 'signup.store.expire':
+        final client = lookup(clients, identifier(args, 'clientRef'));
+        final store = client.signupStore ?? invalidArgs();
+        if (currentCase != 'C-11') invalidArgs();
+        final count = (await store.load()).attempts.length;
+        if (command == 'signup.store.expire') {
+          if (count != 1) invalidArgs();
+          final fixture = File('${store.directory}/auth.json');
+          final envelope = object(jsonDecode(await fixture.readAsString()));
+          final auth = object(envelope['auth']);
+          final attempts = object(auth['attempts']);
+          final entry = object(attempts.values.single);
+          entry['started_at'] =
+              (entry['started_at']! as int) -
+              const Duration(hours: 24).inMilliseconds;
+          await fixture.writeAsString(jsonEncode(envelope));
+        }
+        return {'attempts': count};
       case 'client.create':
         if (args.containsKey('storeRef') && args.containsKey('bearerRef')) {
           invalidArgs();
@@ -315,9 +352,32 @@ final class Driver {
         final storeRef = args.containsKey('storeRef')
             ? identifier(args, 'storeRef')
             : null;
-        final device = fixture == 'emptySession'
-            ? lookup(deviceStores, storeRef ?? invalidArgs())
-            : null;
+        NativeDeviceStore? signupStore;
+        if (args.containsKey('deviceDir')) {
+          final directory = string(args, 'deviceDir');
+          if (currentCase != 'C-11' ||
+              fixture != 'requiredAuth' ||
+              directory != '${Directory.current.path}/signup-device' ||
+              storeRef != null ||
+              args.containsKey('bearerRef')) {
+            invalidArgs();
+          }
+          signupStore = NativeDeviceStore(
+            DeviceScope(
+              app: 'conformance',
+              origin: origin,
+              project: 'conformance',
+              environment: 'default',
+              screen: 'signup',
+            ),
+            directory: directory,
+          );
+        }
+        final device =
+            signupStore ??
+            (fixture == 'emptySession'
+                ? lookup<DeviceStore>(deviceStores, storeRef ?? invalidArgs())
+                : null);
         final store = storeRef != null && device == null
             ? lookup(stores, storeRef).store
             : null;
@@ -339,7 +399,13 @@ final class Driver {
                 fixture: fixture,
               );
               ownedTransports.add(transport.close);
-              return Client(transport.withBearer, bridge, fixture, true);
+              return Client(
+                transport.withBearer,
+                bridge,
+                fixture,
+                true,
+                signupStore: signupStore,
+              );
             }
             final (transport, bridge) = createBridge(
               () {
@@ -542,7 +608,11 @@ final class Driver {
     if (required is! List<Object?> || required.any((cap) => cap is! String)) {
       invalidArgs();
     }
-    final available = [...capabilities, if (protocol == 2) 'realtime-v1'];
+    final available = [
+      ...capabilities,
+      if (protocol == 2) 'realtime-v1',
+      if (required.contains('signup.device')) 'signup.device',
+    ];
     if (required.any((cap) => !available.contains(cap))) unimplemented();
     _protocol = protocol;
     runId = identifier(args, 'runId');

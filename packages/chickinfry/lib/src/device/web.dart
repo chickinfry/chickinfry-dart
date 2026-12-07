@@ -80,6 +80,8 @@ final class WebDeviceStore extends DeviceStore {
     }
   }
 
+  DeviceState? _publishedOverflow;
+
   @override
   Future<DeviceState> load() async {
     requireAvailable();
@@ -87,10 +89,20 @@ final class WebDeviceStore extends DeviceStore {
     try {
       for (var conflicts = 0; conflicts <= deviceLocalRetryLimit; conflicts++) {
         final current = _loadPersistent();
+        final overflow = _publishedOverflow;
+        if (overflow != null &&
+            identical(transientState, overflow) &&
+            _rawValues[current] == _rawValues[lastPersistentState!] &&
+            !overflow.attempts.values.any(
+              (attempt) =>
+                  attempt.expiredAt(DateTime.now().millisecondsSinceEpoch),
+            )) {
+          return overflow;
+        }
         final recovered = reconcileRecovery(current, transientState!);
         if (transientState == null) return lastPersistentState = current;
         if (_commitPersistent(current, recovered)) {
-          return lastPersistentState!;
+          return transientState ?? lastPersistentState!;
         }
         if (transientState == null) return lastPersistentState!;
       }
@@ -119,6 +131,26 @@ final class WebDeviceStore extends DeviceStore {
       }
     }
     return super.read(requireKnown: requireKnown);
+  }
+
+  @override
+  Future<bool> commitClear(DeviceState expected, DeviceState next) async {
+    if (await commit(expected, next)) return true;
+    // Expiry recovery may write while logout waits for the server.
+    for (var conflicts = 0; conflicts < deviceLocalRetryLimit; conflicts++) {
+      final current = await load();
+      if (current.authGeneration != expected.authGeneration) return false;
+      if (await commit(
+        current,
+        DeviceState(
+          generation: current.generation + 1,
+          authGeneration: next.authGeneration,
+        ),
+      )) {
+        return true;
+      }
+    }
+    return false;
   }
 
   @override
@@ -162,6 +194,27 @@ final class WebDeviceStore extends DeviceStore {
         next.authGeneration < current.authGeneration) {
       throw const ClientError('internal');
     }
+    DeviceState? overflow;
+    if (next.authGeneration > current.authGeneration &&
+        next.attempts.length > deviceAttemptLimit) {
+      final live = next.attempts.entries.where(
+        (entry) =>
+            !entry.value.expiredAt(DateTime.now().millisecondsSinceEpoch),
+      );
+      final durable = live.where(
+        (entry) => current.attempts.containsKey(entry.key),
+      );
+      final additional = live.where(
+        (entry) => !current.attempts.containsKey(entry.key),
+      );
+      final keep = [...durable, ...additional].take(deviceAttemptLimit);
+      overflow = next;
+      next = DeviceState(
+        generation: next.generation,
+        authGeneration: next.authGeneration,
+        attempts: Map.fromEntries(keep),
+      );
+    }
     next = prepareWrite(next);
     if (!_safeIntegers(next)) {
       throw const ClientError('resource_exhausted');
@@ -193,6 +246,11 @@ final class WebDeviceStore extends DeviceStore {
     }
     finishRecovery(current);
     lastPersistentState = next;
+    _publishedOverflow = null;
+    if (overflow != null && overflow.attempts.length > next.attempts.length) {
+      _publishedOverflow = transientState = overflow;
+      transientBaseAuthGeneration = next.authGeneration;
+    }
     _rawValues[next] = encoded;
     return true;
   }
