@@ -44,4 +44,6 @@ assert(parsed.verify(rootKeys.publicKey));
 assert.equal(parsed.checkIP('127.0.0.1'), '127.0.0.1');
 fs.writeFileSync(path.join(__dirname, 'server_chain.pem'), leaf + root);
 fs.writeFileSync(path.join(__dirname, 'ca.pem'), root);
-fs.writeFileSync(path.join(__dirname, 'server_key.pem'), leafKeys.privateKey.export({ type: 'pkcs8', format: 'pem' }));
+const keyPath = path.join(__dirname, 'server_key.pem');
+fs.writeFileSync(keyPath, leafKeys.privateKey.export({ type: 'pkcs8', format: 'pem' }));
+fs.chmodSync(keyPath, 0o600);

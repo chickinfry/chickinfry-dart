@@ -2,3 +2,6 @@
 build/
 pubspec.lock
 !/packages/chickinfry/pubspec.lock
+/packages/chickinfry/test/fixtures/ca.pem
+/packages/chickinfry/test/fixtures/server_chain.pem
+/packages/chickinfry/test/fixtures/server_key.pem

@@ -1,9 +1,10 @@
-The loopback TLS certificate and key are disposable test data generated with
-Node's built-in crypto module by `node test/fixtures/generate.cjs`. The test CA
-expires in 2049; the server certificate is valid for one year after regeneration
-and covers only 127.0.0.1. Regenerate the fixtures if the server certificate expires.
-Never use this publicly stored test key as deployment credentials. Only the TLS
-test trusts the CA, in that test isolate's in-memory default security context.
+The loopback TLS certificate chain, CA, and key are disposable test data
+generated with Node's built-in crypto module by `node test/fixtures/generate.cjs`.
+The HTTP test regenerates them before use, and the generated files are not
+committed. The test CA expires in 2049; each server certificate is valid for
+one year and covers only 127.0.0.1. Never use a generated test key as
+deployment credentials. Only the TLS tests trust the CA, in those test
+isolates' security contexts.
 
 `input-structure.json` is copied without changes from
 `generate/testdata/input-structure.json` at commit

@@ -11,6 +11,15 @@ import 'package:test/test.dart';
 import 'support.dart';
 
 void main() {
+  setUpAll(() async {
+    final generated = await Process.run('node', ['test/fixtures/generate.cjs']);
+    if (generated.exitCode != 0) {
+      throw StateError(
+        'TLS fixture generation failed with exit code ${generated.exitCode}.',
+      );
+    }
+  });
+
   test('RT-3 only proven stable SDK versions allow retained bounds', () {
     for (final version in ['3.13.0 (stable)', '3.13.5 (stable)']) {
       expect(provenSdk(version), isTrue);
